@@ -9,6 +9,7 @@ if (Test-Path -LiteralPath $build) {
 }
 $main = Get-Content -LiteralPath (Join-Path $PSScriptRoot '..\main\main.cpp') -Raw
 $patterns = @(
+    '(?ms)^    ssize_t recv_ntp_response\([^\r\n]*\)\r?\n    \{.*?^    \}',
     '(?ms)^    TestStatus ntp_controlled_authentication_rejection\([^\)]*\)\r?\n    \{.*?^    \}',
     '(?ms)^    struct CombinedWorker\r?\n    \{.*?^    \};',
     '(?ms)^    struct NtpPolicyWorker\r?\n    \{.*?^    \};',

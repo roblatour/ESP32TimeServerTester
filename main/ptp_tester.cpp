@@ -6,14 +6,17 @@
 
 #include "ptp_tester.h"
 #include "ptp_auth.h"
+#include "gnss_loss_checks.h"
 
 #include <array>
 #include <algorithm>
 #include <cerrno>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <cstdarg>
 #include <cstring>
+#include <cstdlib>
 #include <limits>
 #include <memory>
 #include <new>
@@ -24,6 +27,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 #include "esp_eth_clock.h"
+#include "esp_eth_mac_esp.h"
 #include "esp_event.h"
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -38,9 +42,12 @@ namespace ptp_tester
     {
         switch (mode)
         {
-        case SelectionMode::Legacy: return "legacy any-Announce suppression";
-        case SelectionMode::Ranked: return "ranked two-fresh-Announce qualification";
-        default: return "unknown";
+        case SelectionMode::Legacy:
+            return "legacy any-Announce suppression";
+        case SelectionMode::Ranked:
+            return "ranked two-fresh-Announce qualification";
+        default:
+            return "unknown";
         }
     }
 
@@ -48,10 +55,14 @@ namespace ptp_tester
     {
         switch (mode)
         {
-        case AuthenticationMode::Disabled: return "disabled (unsigned)";
-        case AuthenticationMode::Mixed: return "enabled, optional (signed with keys, unsigned without keys)";
-        case AuthenticationMode::Required: return "enabled, required";
-        default: return "unknown";
+        case AuthenticationMode::Disabled:
+            return "disabled (unsigned)";
+        case AuthenticationMode::Mixed:
+            return "enabled, optional (signed with keys, unsigned without keys)";
+        case AuthenticationMode::Required:
+            return "enabled, required";
+        default:
+            return "unknown";
         }
     }
 
@@ -86,6 +97,7 @@ namespace ptp_tester
         constexpr size_t MaxMessageSize = 256;
         constexpr size_t MaxFrameSize = 14 + MaxMessageSize;
         constexpr uint8_t MulticastMac[6] = {0x01, 0x1b, 0x19, 0x00, 0x00, 0x00};
+        constexpr uint8_t PeerMulticastMac[6] = {0x01, 0x80, 0xc2, 0x00, 0x00, 0x0e};
         constexpr uint16_t TwoStepFlag = 0x0200;
         constexpr uint16_t UtcValidFlag = 0x0004;
         constexpr uint16_t PtpTimescaleFlag = 0x0008;
@@ -212,7 +224,9 @@ namespace ptp_tester
                 if (lhs[index] != rhs[index])
                     return {lhs[index] < rhs[index] ? -1 : 1, RankFields[index]};
             const int identity = std::memcmp(left.grandmaster, right.grandmaster, 8);
-            return {identity < 0 ? -1 : identity > 0 ? 1 : 0, RankFields[5]};
+            return {identity < 0 ? -1 : identity > 0 ? 1
+                                                     : 0,
+                    RankFields[5]};
         }
 
         bool change_identity(uint8_t *identity, bool smaller)
@@ -310,7 +324,7 @@ namespace ptp_tester
                 if (local.accuracy == (better ? 0x20 : 0xfe))
                     return false;
                 candidate.accuracy = static_cast<uint8_t>(better ? (local.accuracy == 0xfe ? 0x31 : local.accuracy - 1)
-                                                                : (local.accuracy == 0x31 ? 0xfe : local.accuracy + 1));
+                                                                 : (local.accuracy == 0x31 ? 0xfe : local.accuracy + 1));
                 break;
             case 3:
                 if (local.variance == (better ? 0 : 65535))
@@ -358,7 +372,7 @@ namespace ptp_tester
             if (!interval_us(logarithm, interval))
                 return 0;
             return policy.selection == SelectionMode::Legacy ? static_cast<int64_t>(policy.foreign_timeout_ms) * 1000
-                : std::max(static_cast<int64_t>(policy.foreign_timeout_ms) * 1000, interval * 3);
+                                                             : std::max(static_cast<int64_t>(policy.foreign_timeout_ms) * 1000, interval * 3);
         }
 
         bool fresh_sequence(uint16_t previous, uint16_t next)
@@ -407,8 +421,7 @@ namespace ptp_tester
         {
             const int64_t allowance = static_cast<int64_t>(config.processing_allowance_ms) * 1000;
             const int64_t response = static_cast<int64_t>(config.response_window_ms) * 1000;
-            check_us = allowance + 2 * static_cast<int64_t>(
-                std::max(config.response_window_ms, config.request_interval_ms)) * 1000;
+            check_us = allowance + 2 * static_cast<int64_t>(std::max(config.response_window_ms, config.request_interval_ms)) * 1000;
             int64_t announce = 0;
             int64_t sync = 0;
             if (!interval_us(config.policy.log_announce_interval, announce) ||
@@ -450,8 +463,7 @@ namespace ptp_tester
         bool observation_timing(const Config &config, IntervalTiming &timing)
         {
             const int64_t allowance = static_cast<int64_t>(config.processing_allowance_ms) * 1000;
-            timing.check_us = allowance + 2 * static_cast<int64_t>(
-                std::max(config.response_window_ms, config.request_interval_ms)) * 1000;
+            timing.check_us = allowance + 2 * static_cast<int64_t>(std::max(config.response_window_ms, config.request_interval_ms)) * 1000;
             int64_t announce = 0;
             int64_t sync = 0;
             if (!interval_us(config.policy.log_announce_interval, announce) ||
@@ -521,6 +533,18 @@ namespace ptp_tester
         Result classify_foreign(Result observation, bool cleanup_healthy, bool interrupted, bool cancelled)
         {
             return !cleanup_healthy || interrupted || cancelled ? Result::CouldNotRun : observation;
+        }
+
+        Result classify_standby_restoration(Test test, const Config &config, bool contradiction,
+                                            bool recovered, bool service_seen)
+        {
+            if (contradiction)
+                return Result::Fail;
+            if (recovered)
+                return Result::Pass;
+            if (test == Test::StandbyRestartRecovery && config.automated_assist && !service_seen)
+                return Result::CouldNotRun;
+            return Result::Fail;
         }
 
         Result classify_startup_reference(int64_t earliest_start, int64_t latest_start, int64_t listening_us,
@@ -690,7 +714,8 @@ namespace ptp_tester
         {
             if (((test >= Test::SignedMessages && test <= Test::AuthenticationBeforeSelection) ||
                  test == Test::AnnounceAuthenticationPolicy || test == Test::InvalidAuthenticationRefresh ||
-                 test == Test::KeyRotation) && !master.authenticated)
+                 test == Test::KeyRotation) &&
+                !master.authenticated)
                 return "signed scenarios are not applicable to observed unsigned service; provision matching PTP keys on both devices and restart the DUT";
             if ((test == Test::OptionalUnsignedService || test == Test::OptionalSignedRejection) && master.authenticated)
                 return "optional unsigned scenarios are not applicable to a verified signed DUT; intentionally keyless optional service must be configured on the DUT before testing";
@@ -842,7 +867,7 @@ namespace ptp_tester
             {
                 const uint16_t raw_offset = read16(bytes + 44);
                 message.utc_offset = raw_offset < 0x8000 ? static_cast<int16_t>(raw_offset)
-                                                       : static_cast<int16_t>(static_cast<int32_t>(raw_offset) - 65536);
+                                                         : static_cast<int16_t>(static_cast<int32_t>(raw_offset) - 65536);
                 message.priority1 = bytes[47];
                 message.clock_class = bytes[48];
                 message.accuracy = bytes[49];
@@ -879,14 +904,116 @@ namespace ptp_tester
         struct Packet
         {
             uint8_t frame[MaxFrameSize] = {};
+            uint8_t wire[384] = {};
+            uint16_t wire_length = 0;
             uint16_t length = 0;
             bool unsupported_vlan = false;
             bool oversized = false;
             bool hardware_timestamp = false;
+            bool udp_ipv6 = false;
+            uint16_t udp_port = 0;
             Timestamp timestamp{};
             int64_t received_us = 0;
             uint32_t generation = 0;
         };
+
+        uint32_t checksum_sum(const uint8_t *bytes, size_t length, uint32_t sum = 0)
+        {
+            for (; length >= 2; bytes += 2, length -= 2)
+                sum += read16(bytes);
+            if (length)
+                sum += static_cast<uint16_t>(bytes[0] << 8);
+            return sum;
+        }
+
+        uint16_t checksum_fold(uint32_t sum)
+        {
+            while (sum >> 16)
+                sum = (sum & 0xffff) + (sum >> 16);
+            return static_cast<uint16_t>(sum);
+        }
+
+        struct Cadence
+        {
+            int64_t first = 0, last = 0, maximum_error = 0, expected = 0;
+            uint32_t count = 0;
+            uint16_t sequence = 0;
+            bool invalid = false;
+
+            void accept(const Message &message, int64_t now)
+            {
+                int64_t period = 0;
+                if (!interval_us(message.log_interval, period))
+                {
+                    invalid = true;
+                    return;
+                }
+                if (count)
+                {
+                    invalid = invalid || period != expected || now <= last ||
+                              static_cast<uint16_t>(message.sequence - sequence) != 1;
+                    maximum_error = std::max(maximum_error, static_cast<int64_t>(std::llabs(now - last - period)));
+                }
+                else
+                    first = now;
+                last = now;
+                expected = period;
+                sequence = message.sequence;
+                ++count;
+            }
+
+            bool pass() const
+            {
+                // Software RX: mean ±20%, each interarrival ±50% plus 20 ms scheduling allowance.
+                return count >= 4 && !invalid &&
+                       std::fabs(static_cast<long double>(last - first) / (count - 1) - expected) <= expected * 0.20L &&
+                       maximum_error <= expected / 2 + 20000;
+            }
+        };
+
+        bool consistent_time(const Timestamp &tai, int16_t utc_offset, int64_t ptp_us,
+                             uint64_t ntp, int64_t ntp_us, uint32_t uncertainty_us, long double &error_us)
+        {
+            if (uncertainty_us > 20000 || std::llabs(ptp_us - ntp_us) > 2000000 ||
+                tai.nanoseconds >= 1000000000U || utc_offset < 0 || utc_offset > 100)
+                return false;
+            // Unfold NTP's 2036 era around the independently received PTP epoch, never host wall time.
+            const int64_t ptp_utc = static_cast<int64_t>(tai.seconds) - utc_offset;
+            int64_t ntp_seconds = static_cast<int64_t>(ntp >> 32) - 2208988800LL;
+            while (ntp_seconds - ptp_utc > 2147483648LL)
+                ntp_seconds -= 4294967296LL;
+            while (ptp_utc - ntp_seconds > 2147483648LL)
+                ntp_seconds += 4294967296LL;
+            const long double ntp_fraction = static_cast<uint32_t>(ntp) * (1000000.0L / 4294967296.0L);
+            error_us = (static_cast<long double>(ptp_utc) - ntp_seconds) * 1000000.0L +
+                       tai.nanoseconds / 1000.0L - ntp_fraction - (ptp_us - ntp_us);
+            return std::fabs(error_us) + uncertainty_us <= 100000.0L;
+        }
+
+        bool udp_header_valid(const uint8_t *frame, size_t length, bool ipv6, uint8_t type)
+        {
+            const size_t h = ipv6 ? 40 : 20;
+            if (length < 14 + h + 8 || read16(frame + 12) != (ipv6 ? 0x86dd : 0x0800))
+                return false;
+            const uint8_t mac4[] = {1, 0, 0x5e, 0, 1, 0x81}, mac6[] = {0x33, 0x33, 0, 0, 1, 0x81};
+            const uint8_t group4[] = {224, 0, 1, 129};
+            const uint8_t group6[] = {0xff, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0x81};
+            const uint8_t *ip = frame + 14, *udp = ip + h;
+            const size_t n = read16(udp + 4);
+            const uint16_t port = type == 0 || type == 1 ? 319 : 320;
+            if (std::memcmp(frame, ipv6 ? mac6 : mac4, 6) ||
+                std::memcmp(ip + (ipv6 ? 24 : 16), ipv6 ? group6 : group4, ipv6 ? 16 : 4) ||
+                ip[0] != (ipv6 ? 0x60 : 0x45) || ip[1] != 0 || // DUT DSCP/ECN policy: zero.
+                ip[ipv6 ? 7 : 8] != 1 || ip[ipv6 ? 6 : 9] != 17 ||
+                n < 42 || n > length - 14 - h || read16(udp) != port || read16(udp + 2) != port ||
+                read16(ip + (ipv6 ? 4 : 2)) != n + (ipv6 ? 0 : h) ||
+                (!ipv6 && ((read16(ip + 6) & 0xbfff) || checksum_fold(checksum_sum(ip, h)) != 0xffff)) ||
+                read16(udp + 6) == 0)
+                return false;
+            uint32_t sum = checksum_sum(ip + (ipv6 ? 8 : 12), ipv6 ? 32 : 8);
+            sum += static_cast<uint32_t>(n) + 17;
+            return checksum_fold(checksum_sum(udp, n, sum)) == 0xffff;
+        }
 
         ParseResult parse_config_message(const Packet &packet, const Config &config, const Authenticator &auth, Message &message)
         {
@@ -947,7 +1074,7 @@ namespace ptp_tester
             }
             if (slot == nullptr)
                 slot = &*std::min_element(pairs.begin(), pairs.end(), [](const Pair &left, const Pair &right)
-                                         { return left.first_us < right.first_us; });
+                                          { return left.first_us < right.first_us; });
             if (!slot->occupied || slot->sequence != message.sequence || slot->minor_version != message.minor_version ||
                 std::memcmp((slot->sync_seen ? slot->sync : slot->follow).source, message.source, 10) != 0)
             {
@@ -1033,6 +1160,23 @@ namespace ptp_tester
                                                 sync_correction - measurement.mean_path_delay_ns;
             return std::isfinite(measurement.mean_path_delay_ns) && std::isfinite(measurement.local_minus_master_ns) &&
                    measurement.mean_path_delay_ns >= 0 && measurement.mean_path_delay_ns <= 1000000000.0L;
+        }
+
+        Timestamp software_timestamp(int64_t time_us)
+        {
+            return {static_cast<uint64_t>(time_us / 1000000), static_cast<uint32_t>(time_us % 1000000) * 1000};
+        }
+
+        bool calculate_fallback_measurement(const Pair &pair, const Timestamp &transmit, int64_t sent_us,
+                                            bool transmit_hardware, const Message &response, Measurement &measurement)
+        {
+            Pair local_pair = pair;
+            if (!pair.reception.hardware_timestamp || !transmit_hardware)
+            {
+                local_pair.reception.timestamp = software_timestamp(pair.reception.received_us);
+                return calculate_measurement(local_pair, software_timestamp(sent_us), response, measurement);
+            }
+            return calculate_measurement(local_pair, transmit, response, measurement);
         }
 
         bool raw_delay_match(const Packet &packet, const uint8_t *master, uint16_t sequence, const uint8_t *requester)
@@ -1193,7 +1337,8 @@ namespace ptp_tester
                             ++out_of_order;
                     }
                 }
-                if (!existing && std::all_of(pending.begin(), pending.end(), [](const Pair &pair) { return pair.occupied; }))
+                if (!existing && std::all_of(pending.begin(), pending.end(), [](const Pair &pair)
+                                             { return pair.occupied; }))
                 {
                     ++unmatched;
                     ++expired;
@@ -1241,12 +1386,37 @@ namespace ptp_tester
 
         enum class Mutation : uint8_t
         {
-            WrongDomain, Version, MinorVersion, UnsupportedMinorVersion, Transport, ReservedDomain, ReservedHeader,
-            Flags, Control, ShortHeader, ShortBody, InconsistentLength, Oversized,
-            ExtraTlv, AuthenticationTlv, TruncatedTlv, OddTlv, OverrunningTlv,
-            ZeroIdentity, OnesIdentity, ZeroPort, ReservedPort, OwnIdentity,
-            InvalidNanoseconds, PositiveCorrection, NegativeCorrection, WrongDestination, Vlan,
-            Padding, SecondPort, Count
+            WrongDomain,
+            Version,
+            MinorVersion,
+            UnsupportedMinorVersion,
+            Transport,
+            ReservedDomain,
+            ReservedHeader,
+            Flags,
+            Control,
+            ShortHeader,
+            ShortBody,
+            InconsistentLength,
+            Oversized,
+            ExtraTlv,
+            AuthenticationTlv,
+            TruncatedTlv,
+            OddTlv,
+            OverrunningTlv,
+            ZeroIdentity,
+            OnesIdentity,
+            ZeroPort,
+            ReservedPort,
+            OwnIdentity,
+            InvalidNanoseconds,
+            PositiveCorrection,
+            NegativeCorrection,
+            WrongDestination,
+            Vlan,
+            Padding,
+            SecondPort,
+            Count
         };
 
         constexpr const char *MutationNames[] = {
@@ -1255,8 +1425,7 @@ namespace ptp_tester
             "extra-TLV", "authentication-TLV-unsupported", "truncated-TLV", "odd-TLV", "overrunning-TLV",
             "zero-clock", "ones-clock", "zero-port", "reserved-port", "target-clock",
             "nanoseconds", "positive-correction", "negative-correction", "destination-filter", "VLAN-filter",
-            "legal-padding", "distinct-valid-port"
-        };
+            "legal-padding", "distinct-valid-port"};
         static_assert(sizeof(MutationNames) / sizeof(MutationNames[0]) == static_cast<size_t>(Mutation::Count));
 
         size_t mutate_request(uint8_t *frame, Mutation mutation, const uint8_t *master)
@@ -1265,26 +1434,56 @@ namespace ptp_tester
             size_t length = 60;
             switch (mutation)
             {
-            case Mutation::WrongDomain: ++message[4]; break;
-            case Mutation::Version: message[1] = 3; break;
-            case Mutation::MinorVersion: promote_to_v21(message); break;
-            case Mutation::UnsupportedMinorVersion: message[1] = 0x22; break;
-            case Mutation::Transport: message[0] |= 0x10; break;
-            case Mutation::ReservedDomain: message[5] = 1; break;
-            case Mutation::ReservedHeader: message[16] = 1; break;
-            case Mutation::Flags: write16(message + 6, 0x0200); break;
-            case Mutation::Control: message[32] = 5; break;
-            case Mutation::ShortHeader: write16(message + 2, 32); break;
-            case Mutation::ShortBody: write16(message + 2, 42); break;
-            case Mutation::InconsistentLength: write16(message + 2, 64); break;
-            case Mutation::Oversized: length = MaxFrameSize; write16(message + 2, MaxMessageSize); break;
+            case Mutation::WrongDomain:
+                ++message[4];
+                break;
+            case Mutation::Version:
+                message[1] = 3;
+                break;
+            case Mutation::MinorVersion:
+                promote_to_v21(message);
+                break;
+            case Mutation::UnsupportedMinorVersion:
+                message[1] = 0x22;
+                break;
+            case Mutation::Transport:
+                message[0] |= 0x10;
+                break;
+            case Mutation::ReservedDomain:
+                message[5] = 1;
+                break;
+            case Mutation::ReservedHeader:
+                message[16] = 1;
+                break;
+            case Mutation::Flags:
+                write16(message + 6, 0x0200);
+                break;
+            case Mutation::Control:
+                message[32] = 5;
+                break;
+            case Mutation::ShortHeader:
+                write16(message + 2, 32);
+                break;
+            case Mutation::ShortBody:
+                write16(message + 2, 42);
+                break;
+            case Mutation::InconsistentLength:
+                write16(message + 2, 64);
+                break;
+            case Mutation::Oversized:
+                length = MaxFrameSize;
+                write16(message + 2, MaxMessageSize);
+                break;
             case Mutation::ExtraTlv:
             case Mutation::AuthenticationTlv:
                 length = 62;
                 write16(message + 2, 48);
                 write16(message + 44, mutation == Mutation::AuthenticationTlv ? 0x8009 : 0x1234);
                 break;
-            case Mutation::TruncatedTlv: write16(message + 2, 46); message[44] = 0x12; break;
+            case Mutation::TruncatedTlv:
+                write16(message + 2, 46);
+                message[44] = 0x12;
+                break;
             case Mutation::OddTlv:
             case Mutation::OverrunningTlv:
                 length = 64;
@@ -1292,25 +1491,53 @@ namespace ptp_tester
                 write16(message + 44, 0x1234);
                 write16(message + 46, mutation == Mutation::OddTlv ? 1 : 4);
                 break;
-            case Mutation::ZeroIdentity: std::memset(message + 20, 0, 8); break;
-            case Mutation::OnesIdentity: std::memset(message + 20, 0xff, 8); break;
-            case Mutation::ZeroPort: write16(message + 28, 0); break;
-            case Mutation::ReservedPort: write16(message + 28, 0xffff); break;
-            case Mutation::OwnIdentity: std::memcpy(message + 20, master, 8); break;
-            case Mutation::InvalidNanoseconds:
-                message[40] = 0x3b; message[41] = 0x9a; message[42] = 0xca; message[43] = 0x00;
+            case Mutation::ZeroIdentity:
+                std::memset(message + 20, 0, 8);
                 break;
-            case Mutation::PositiveCorrection: message[15] = 1; break;
-            case Mutation::NegativeCorrection: std::memset(message + 8, 0xff, 8); break;
-            case Mutation::WrongDestination: frame[0] = 0x03; frame[5] = 1; break;
+            case Mutation::OnesIdentity:
+                std::memset(message + 20, 0xff, 8);
+                break;
+            case Mutation::ZeroPort:
+                write16(message + 28, 0);
+                break;
+            case Mutation::ReservedPort:
+                write16(message + 28, 0xffff);
+                break;
+            case Mutation::OwnIdentity:
+                std::memcpy(message + 20, master, 8);
+                break;
+            case Mutation::InvalidNanoseconds:
+                message[40] = 0x3b;
+                message[41] = 0x9a;
+                message[42] = 0xca;
+                message[43] = 0x00;
+                break;
+            case Mutation::PositiveCorrection:
+                message[15] = 1;
+                break;
+            case Mutation::NegativeCorrection:
+                std::memset(message + 8, 0xff, 8);
+                break;
+            case Mutation::WrongDestination:
+                frame[0] = 0x03;
+                frame[5] = 1;
+                break;
             case Mutation::Vlan:
                 std::memmove(frame + 18, frame + 14, 46);
-                write16(frame + 12, 0x8100); write16(frame + 14, 1); write16(frame + 16, 0x88f7);
+                write16(frame + 12, 0x8100);
+                write16(frame + 14, 1);
+                write16(frame + 16, 0x88f7);
                 length = 64;
                 break;
-            case Mutation::Padding: frame[58] = 0xa5; frame[59] = 0x5a; break;
-            case Mutation::SecondPort: write16(message + 28, 2); break;
-            case Mutation::Count: break;
+            case Mutation::Padding:
+                frame[58] = 0xa5;
+                frame[59] = 0x5a;
+                break;
+            case Mutation::SecondPort:
+                write16(message + 28, 2);
+                break;
+            case Mutation::Count:
+                break;
             }
             return length;
         }
@@ -1411,8 +1638,7 @@ namespace ptp_tester
         };
 
         constexpr const char *UdpMutationNames[] = {
-            "wrong-domain", "wrong-version", "inconsistent-length", "zero-clock-identity", "truncated-header"
-        };
+            "wrong-domain", "wrong-version", "inconsistent-length", "zero-clock-identity", "truncated-header"};
         static_assert(std::size(UdpMutationNames) == static_cast<size_t>(UdpMutation::Count));
 
         size_t make_udp_delay_request(uint8_t *message, const uint8_t *local_mac, const uint8_t *identity,
@@ -1424,12 +1650,22 @@ namespace ptp_tester
             std::memcpy(message, frame + 14, 44);
             switch (mutation)
             {
-            case UdpMutation::WrongDomain: ++message[4]; break;
-            case UdpMutation::WrongVersion: message[1] = 3; break;
-            case UdpMutation::InconsistentLength: write16(message + 2, 43); break;
-            case UdpMutation::ZeroClockIdentity: std::memset(message + 20, 0, 8); break;
-            case UdpMutation::Truncated: return 33;
-            case UdpMutation::Count: break;
+            case UdpMutation::WrongDomain:
+                ++message[4];
+                break;
+            case UdpMutation::WrongVersion:
+                message[1] = 3;
+                break;
+            case UdpMutation::InconsistentLength:
+                write16(message + 2, 43);
+                break;
+            case UdpMutation::ZeroClockIdentity:
+                std::memset(message + 20, 0, 8);
+                break;
+            case UdpMutation::Truncated:
+                return 33;
+            case UdpMutation::Count:
+                break;
             }
             return 44;
         }
@@ -1446,6 +1682,293 @@ namespace ptp_tester
         bool udp_timestamp_present(const Timestamp &timestamp)
         {
             return timestamp.seconds != 0 || timestamp.nanoseconds != 0;
+        }
+
+        constexpr uint16_t UdpEventPortNumber = 319;
+        constexpr uint16_t UdpGeneralPortNumber = 320;
+        constexpr uint8_t UdpIpv4GroupBytes[4] = {224, 0, 1, 129};
+        constexpr uint8_t UdpIpv6GroupBytes[16] = {0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x81};
+
+        bool membership_report(const uint8_t *frame, size_t length, bool ipv6)
+        {
+            if (length < (ipv6 ? 14U + 40 + 8 + 8 : 14U + 20 + 8))
+                return false;
+            const uint8_t *ip = frame + 14;
+            size_t h = ipv6 ? 40 : (ip[0] & 15) * 4U;
+            size_t end = ipv6 ? 40 + read16(ip + 4) : read16(ip + 2);
+            if (end + 14 > length || end < h + 8 || ip[ipv6 ? 7 : 8] != 1)
+                return false;
+            if (ipv6)
+            {
+                if (read16(frame + 12) != 0x86dd || ip[6] != 0 || ip[40] != 58 || ip[41] != 0 ||
+                    ip[42] != 5 || ip[43] != 2 || read16(ip + 44) != 0)
+                    return false;
+                h += 8; // Hop-by-Hop Router Alert, value zero (MLD).
+            }
+            else if (read16(frame + 12) != 0x0800 || h < 20 || h + 8 > end || ip[9] != 2 ||
+                     checksum_fold(checksum_sum(ip, h)) != 0xffff)
+                return false;
+            const uint8_t *report = ip + h;
+            const size_t n = end - h;
+            const uint32_t pseudo = ipv6 ? checksum_sum(ip + 8, 32) + static_cast<uint32_t>(n) + 58 : 0;
+            if (checksum_fold(checksum_sum(report, n, pseudo)) != 0xffff || report[1] != 0)
+                return false;
+            const uint8_t *group = ipv6 ? UdpIpv6GroupBytes : UdpIpv4GroupBytes;
+            const size_t address = ipv6 ? 16 : 4;
+            if ((!ipv6 && (report[0] == 0x12 || report[0] == 0x16)) || (ipv6 && report[0] == 131))
+                return n >= (ipv6 ? 24U : 8U) &&
+                       std::memcmp(report + (ipv6 ? 8 : 4), group, address) == 0;
+            if (report[0] != (ipv6 ? 143 : 0x22))
+                return false;
+            size_t position = 8;
+            for (unsigned index = 0; index < read16(report + 6); ++index)
+            {
+                if (position + 4 + address > n)
+                    return false;
+                const uint8_t *record = report + position;
+                const size_t sources = read16(record + 2);
+                const size_t record_size = 4 + address + sources * address + record[1] * 4U;
+                if (record_size > n - position)
+                    return false;
+                if (std::memcmp(record + 4, group, address) == 0 &&
+                    (record[0] == 2 || record[0] == 4 ||
+                     ((record[0] == 1 || record[0] == 3 || record[0] == 5) && sources)))
+                    return true;
+                position += record_size;
+            }
+            return false;
+        }
+
+        size_t make_membership_query(uint8_t *frame, const uint8_t *mac, const uint8_t *source, bool ipv6)
+        {
+            const size_t length = ipv6 ? 86 : 60;
+            std::memset(frame, 0, length);
+            const uint8_t mac4[] = {1, 0, 0x5e, 0, 0, 1}, mac6[] = {0x33, 0x33, 0, 0, 0, 1};
+            std::memcpy(frame, ipv6 ? mac6 : mac4, 6);
+            std::memcpy(frame + 6, mac, 6);
+            write16(frame + 12, ipv6 ? 0x86dd : 0x0800);
+            uint8_t *ip = frame + 14;
+            uint8_t *query = ip + (ipv6 ? 48 : 24);
+            if (ipv6)
+            {
+                ip[0] = 0x60;
+                write16(ip + 4, 32);
+                ip[6] = 0;
+                ip[7] = 1;
+                std::memcpy(ip + 8, source, 16);
+                ip[24] = 0xff;
+                ip[25] = 2;
+                ip[39] = 1;
+                ip[40] = 58;
+                ip[42] = 5;
+                ip[43] = 2;
+                ip[46] = 1;
+                query[0] = 130;
+                write16(query + 4, 1000);
+                write16(query + 2, static_cast<uint16_t>(~checksum_fold(
+                                       checksum_sum(query, 24, checksum_sum(ip + 8, 32) + 24 + 58))));
+            }
+            else
+            {
+                ip[0] = 0x46;
+                write16(ip + 2, 32);
+                ip[8] = 1;
+                ip[9] = 2;
+                std::memcpy(ip + 12, source, 4);
+                ip[16] = 224;
+                ip[19] = 1;
+                ip[20] = 0x94;
+                ip[21] = 4;
+                write16(ip + 10, static_cast<uint16_t>(~checksum_fold(checksum_sum(ip, 24))));
+                query[0] = 0x11;
+                query[1] = 10;
+                write16(query + 2, static_cast<uint16_t>(~checksum_fold(checksum_sum(query, 8))));
+            }
+            return length;
+        }
+
+        uint32_t checksum_add(uint32_t sum, const uint8_t *bytes, size_t length)
+        {
+            for (size_t index = 0; index + 1 < length; index += 2)
+                sum += read16(bytes + index);
+            if (length & 1)
+                sum += static_cast<uint32_t>(bytes[length - 1]) << 8;
+            return sum;
+        }
+
+        uint16_t checksum_finish(uint32_t sum)
+        {
+            while (sum >> 16)
+                sum = (sum & 0xffff) + (sum >> 16);
+            return static_cast<uint16_t>(~sum);
+        }
+
+        // Builds an Ethernet/IP/UDP event-port (319 -> 319) multicast frame so the EMAC can
+        // return a hardware TX timestamp, which the UDP socket API cannot provide.
+        size_t make_raw_udp_event_frame(uint8_t *frame, size_t capacity, bool ipv6, const uint8_t *source_mac,
+                                        const uint8_t *source_ip, const uint8_t *payload, size_t payload_length,
+                                        uint16_t identification)
+        {
+            const size_t ip_header = ipv6 ? 40 : 20;
+            const size_t udp_length = 8 + payload_length;
+            const size_t length = 14 + ip_header + udp_length;
+            if (frame == nullptr || source_mac == nullptr || source_ip == nullptr || payload == nullptr ||
+                payload_length > MaxMessageSize || capacity < std::max<size_t>(60, length))
+                return 0;
+            std::memset(frame, 0, std::max<size_t>(60, length));
+            const uint8_t ipv4_mac[6] = {0x01, 0x00, 0x5e, 0x00, 0x01, 0x81};
+            const uint8_t ipv6_mac[6] = {0x33, 0x33, 0x00, 0x00, 0x01, 0x81};
+            std::memcpy(frame, ipv6 ? ipv6_mac : ipv4_mac, 6);
+            std::memcpy(frame + 6, source_mac, 6);
+            write16(frame + 12, ipv6 ? 0x86dd : 0x0800);
+            uint8_t *ip = frame + 14;
+            uint8_t *udp = ip + ip_header;
+            uint32_t sum = 0;
+            if (ipv6)
+            {
+                ip[0] = 0x60;
+                write16(ip + 4, static_cast<uint16_t>(udp_length));
+                ip[6] = 17;
+                ip[7] = 1;
+                std::memcpy(ip + 8, source_ip, 16);
+                std::memcpy(ip + 24, UdpIpv6GroupBytes, 16);
+                sum = checksum_add(sum, ip + 8, 32);
+            }
+            else
+            {
+                ip[0] = 0x45;
+                write16(ip + 2, static_cast<uint16_t>(ip_header + udp_length));
+                write16(ip + 4, identification);
+                ip[8] = 1;
+                ip[9] = 17;
+                std::memcpy(ip + 12, source_ip, 4);
+                std::memcpy(ip + 16, UdpIpv4GroupBytes, 4);
+                write16(ip + 10, checksum_finish(checksum_add(0, ip, 20)));
+                sum = checksum_add(sum, ip + 12, 8);
+            }
+            sum += 17 + static_cast<uint32_t>(udp_length);
+            write16(udp, 319);
+            write16(udp + 2, 319);
+            write16(udp + 4, static_cast<uint16_t>(udp_length));
+            std::memcpy(udp + 8, payload, payload_length);
+            uint16_t checksum = checksum_finish(checksum_add(sum, udp, udp_length));
+            write16(udp + 6, checksum == 0 ? 0xffff : checksum);
+            return std::max<size_t>(60, length);
+        }
+
+        // Locates a PTP payload in an untagged IPv4/IPv6 UDP frame from one selected source address.
+        bool locate_udp_ptp(const uint8_t *frame, size_t length, const uint8_t *source4, const uint8_t *source6,
+                            bool &ipv6, size_t &offset, size_t &payload_length, uint16_t &port)
+        {
+            if (frame == nullptr || length < 14)
+                return false;
+            const uint16_t type = read16(frame + 12);
+            const uint8_t *ip = frame + 14;
+            size_t udp = 0;
+            size_t end = 0;
+            if (type == 0x0800 && source4 != nullptr && length >= 14 + 20 + 8)
+            {
+                const size_t header = static_cast<size_t>(ip[0] & 0x0f) * 4;
+                const size_t total = read16(ip + 2);
+                if ((ip[0] >> 4) != 4 || header < 20 || ip[9] != 17 || (read16(ip + 6) & 0x3fff) != 0 ||
+                    total < header + 8 || 14 + total > length || std::memcmp(ip + 12, source4, 4) != 0)
+                    return false;
+                ipv6 = false;
+                udp = 14 + header;
+                end = 14 + total;
+            }
+            else if (type == 0x86dd && source6 != nullptr && length >= 14 + 40 + 8)
+            {
+                end = 14 + 40 + static_cast<size_t>(read16(ip + 4));
+                if ((ip[0] >> 4) != 6 || ip[6] != 17 || end > length || std::memcmp(ip + 8, source6, 16) != 0)
+                    return false;
+                ipv6 = true;
+                udp = 14 + 40;
+            }
+            else
+                return false;
+            if (udp + 8 > end)
+                return false;
+            const size_t udp_length = read16(frame + udp + 4);
+            port = read16(frame + udp + 2);
+            if ((port != UdpEventPortNumber && port != UdpGeneralPortNumber) || udp_length < 8 || udp + udp_length > end)
+                return false;
+            offset = udp + 8;
+            payload_length = udp_length - 8;
+            return true;
+        }
+
+        struct UdpHardwareSample
+        {
+            long double master_sync_ns = 0;     // t1 + Sync corrections, relative to the first sample.
+            long double local_sync_ns = 0;      // t2 hardware RX, relative to the first sample.
+            long double master_interval_ns = 0; // (t4 - t1) less all corrections.
+            long double local_interval_ns = 0;  // t3 hardware TX - t2 hardware RX.
+        };
+
+        struct UdpHardwareSummary
+        {
+            size_t count = 0;
+            bool rate_estimated = false;
+            long double rate_offset_ppm = 0;
+            long double max_sync_timeline_deviation_ns = 0;
+            long double median_ns = 0;
+            long double spread_ns = 0;
+            long double minimum_ns = 0;
+            long double maximum_ns = 0;
+        };
+
+        constexpr size_t MaxUdpHardwareSamples = 64;
+        constexpr long double MaxUdpHardwareRateOffsetPpm = 1000.0L;
+        constexpr long double MaxMasterSyncTimelineDeviationNs = 1000000.0L;
+
+        Result classify_udp_hardware(const UdpHardwareSample *samples, size_t count, size_t required,
+                                     long double max_delay_ns, long double max_spread_ns, UdpHardwareSummary &summary)
+        {
+            summary = {};
+            summary.count = count;
+            if (samples == nullptr || count == 0 || count > MaxUdpHardwareSamples || count < required)
+                return Result::Fail;
+            long double ratio = 1.0L;
+            const long double master_span = samples[count - 1].master_sync_ns - samples[0].master_sync_ns;
+            const long double local_span = samples[count - 1].local_sync_ns - samples[0].local_sync_ns;
+            // The tester PHC is free-running; remove its rate difference over the short t2..t3 interval.
+            if (!std::isfinite(master_span) || !std::isfinite(local_span) || master_span <= 0 || local_span <= 0)
+                return Result::Fail;
+            if (master_span >= 100000000.0L)
+            {
+                ratio = local_span / master_span;
+                summary.rate_estimated = true;
+                summary.rate_offset_ppm = (ratio - 1.0L) * 1000000.0L;
+            }
+            if (!std::isfinite(ratio) || ratio <= 0)
+                return Result::Fail;
+            for (size_t index = 1; index < count; ++index)
+            {
+                if (!std::isfinite(samples[index].master_sync_ns) || !std::isfinite(samples[index].local_sync_ns) ||
+                    samples[index].master_sync_ns <= samples[index - 1].master_sync_ns ||
+                    samples[index].local_sync_ns <= samples[index - 1].local_sync_ns)
+                    return Result::Fail;
+                const long double deviation = std::fabs((samples[index].local_sync_ns - samples[0].local_sync_ns) -
+                                                        (samples[index].master_sync_ns - samples[0].master_sync_ns) * ratio);
+                if (!std::isfinite(deviation))
+                    return Result::Fail;
+                summary.max_sync_timeline_deviation_ns = std::max(summary.max_sync_timeline_deviation_ns, deviation);
+            }
+            std::array<long double, MaxUdpHardwareSamples> delays{};
+            for (size_t index = 0; index < count; ++index)
+                delays[index] = (samples[index].master_interval_ns - samples[index].local_interval_ns / ratio) / 2.0L;
+            std::sort(delays.begin(), delays.begin() + static_cast<std::ptrdiff_t>(count));
+            summary.minimum_ns = delays[0];
+            summary.maximum_ns = delays[count - 1];
+            summary.median_ns = count % 2 ? delays[count / 2] : (delays[count / 2 - 1] + delays[count / 2]) / 2.0L;
+            summary.spread_ns = delays[count - 1 - count / 4] - delays[count / 4];
+            if (!std::isfinite(summary.median_ns) || !std::isfinite(summary.spread_ns) ||
+                std::fabs(summary.rate_offset_ppm) > MaxUdpHardwareRateOffsetPpm ||
+                summary.max_sync_timeline_deviation_ns > MaxMasterSyncTimelineDeviationNs ||
+                summary.median_ns < 0 || summary.median_ns > max_delay_ns || summary.spread_ns > max_spread_ns)
+                return Result::Fail;
+            return Result::Pass;
         }
 
         struct UdpObservation
@@ -1530,13 +2053,22 @@ namespace ptp_tester
 
         enum class AuthMutation : uint8_t
         {
-            UnknownKey, WrongKey, Body, Icv, Spp, Indicators, TlvType, TlvLength, Truncated, Duplicate, Count
+            UnknownKey,
+            WrongKey,
+            Body,
+            Icv,
+            Spp,
+            Indicators,
+            TlvType,
+            TlvLength,
+            Truncated,
+            Duplicate,
+            Count
         };
 
         constexpr const char *AuthMutationNames[] = {
             "unknown-key-id", "wrong-key-value", "tampered-body", "tampered-ICV", "wrong-SPP",
-            "unsupported-indicators", "wrong-TLV-type", "wrong-TLV-length", "truncated-ICV", "duplicate-authentication-TLV"
-        };
+            "unsupported-indicators", "wrong-TLV-type", "wrong-TLV-length", "truncated-ICV", "duplicate-authentication-TLV"};
         static_assert(std::size(AuthMutationNames) == static_cast<size_t>(AuthMutation::Count));
 
         size_t mutate_authentication(uint8_t *message, size_t length, AuthMutation mutation)
@@ -1544,21 +2076,39 @@ namespace ptp_tester
             const size_t body = length - AuthTlvSize;
             switch (mutation)
             {
-            case AuthMutation::UnknownKey: message[body + 6] ^= 0x80; break;
-            case AuthMutation::WrongKey: break; // Signed with a different value by the caller.
-            case AuthMutation::Body: message[34] ^= 1; break;
-            case AuthMutation::Icv: message[length - 1] ^= 1; break;
-            case AuthMutation::Spp: message[body + 4] ^= 1; break;
-            case AuthMutation::Indicators: message[body + 5] = 1; break;
-            case AuthMutation::TlvType: message[body + 1] ^= 1; break;
-            case AuthMutation::TlvLength: message[body + 3] -= 2; break;
-            case AuthMutation::Truncated: length -= 2; break;
+            case AuthMutation::UnknownKey:
+                message[body + 6] ^= 0x80;
+                break;
+            case AuthMutation::WrongKey:
+                break; // Signed with a different value by the caller.
+            case AuthMutation::Body:
+                message[34] ^= 1;
+                break;
+            case AuthMutation::Icv:
+                message[length - 1] ^= 1;
+                break;
+            case AuthMutation::Spp:
+                message[body + 4] ^= 1;
+                break;
+            case AuthMutation::Indicators:
+                message[body + 5] = 1;
+                break;
+            case AuthMutation::TlvType:
+                message[body + 1] ^= 1;
+                break;
+            case AuthMutation::TlvLength:
+                message[body + 3] -= 2;
+                break;
+            case AuthMutation::Truncated:
+                length -= 2;
+                break;
             case AuthMutation::Duplicate:
                 std::memcpy(message + length, message + body, AuthTlvSize);
                 length += AuthTlvSize;
                 write16(message + 2, static_cast<uint16_t>(length));
                 break;
-            case AuthMutation::Count: break;
+            case AuthMutation::Count:
+                break;
             }
             return length;
         }
@@ -1566,8 +2116,7 @@ namespace ptp_tester
         constexpr AuthMutation KeylessProbes[] = {
             AuthMutation::Count, AuthMutation::UnknownKey, AuthMutation::Body, AuthMutation::Icv,
             AuthMutation::Spp, AuthMutation::Indicators, AuthMutation::TlvType,
-            AuthMutation::TlvLength, AuthMutation::Truncated, AuthMutation::Duplicate
-        };
+            AuthMutation::TlvLength, AuthMutation::Truncated, AuthMutation::Duplicate};
 
         bool sign_rejection_probe(uint8_t *message, size_t capacity, size_t &length,
                                   const Authenticator &auth, AuthMutation mutation)
@@ -1608,11 +2157,18 @@ namespace ptp_tester
         uint8_t s_local_identity[10] = {};
         std::atomic<bool> s_ready{false};
         std::atomic<bool> s_active{false};
+        std::atomic<bool> s_peer_snoop{false};
         std::atomic<uint32_t> s_target_prefix{0};
         std::atomic<uint16_t> s_target_suffix{0};
         std::atomic<bool> s_link_up{false};
         std::atomic<uint32_t> s_generation{0};
         std::atomic<uint32_t> s_drops{0};
+        // UDP hardware-timestamp snoop: sources are written only while no family bit is set.
+        std::atomic<uint8_t> s_udp_snoop_families{0};
+        std::atomic<bool> s_membership_snoop{false};
+        uint8_t s_membership_mac[6] = {};
+        uint8_t s_udp_snoop_ipv4[4] = {};
+        uint8_t s_udp_snoop_ipv6[16] = {};
         esp_event_handler_instance_t s_event_instance = nullptr;
         uint16_t s_sequence = 0;
         uint64_t s_request_nonce = 0;
@@ -1637,6 +2193,52 @@ namespace ptp_tester
             }
         }
 
+        void read_hardware_timestamp(const void *info, Packet &packet)
+        {
+#if SOC_EMAC_IEEE1588V2_SUPPORTED
+            if (info != nullptr)
+            {
+                const eth_mac_time_t timestamp = *static_cast<const eth_mac_time_t *>(info);
+                if ((timestamp.seconds != 0 || timestamp.nanoseconds != 0) && timestamp.nanoseconds < 1000000000U)
+                {
+                    packet.hardware_timestamp = true;
+                    packet.timestamp.seconds = timestamp.seconds;
+                    packet.timestamp.nanoseconds = timestamp.nanoseconds;
+                }
+            }
+#else
+            (void)info;
+            (void)packet;
+#endif
+        }
+
+        void snoop_udp(const uint8_t *buffer, uint32_t length, const void *info)
+        {
+            const uint8_t families = s_udp_snoop_families.load();
+            bool ipv6 = false;
+            size_t offset = 0;
+            size_t payload = 0;
+            uint16_t port = 0;
+            if (!locate_udp_ptp(buffer, length, (families & 1) ? s_udp_snoop_ipv4 : nullptr,
+                                (families & 2) ? s_udp_snoop_ipv6 : nullptr, ipv6, offset, payload, port))
+                return;
+            Packet packet{};
+            packet.wire_length = static_cast<uint16_t>(std::min<size_t>(length, sizeof(packet.wire)));
+            std::memcpy(packet.wire, buffer, packet.wire_length);
+            const size_t copied = std::min(payload, MaxMessageSize);
+            packet.oversized = payload > MaxMessageSize;
+            packet.length = static_cast<uint16_t>(14 + copied);
+            std::memcpy(packet.frame, buffer, 14);
+            std::memcpy(packet.frame + 14, buffer + offset, copied);
+            packet.udp_ipv6 = ipv6;
+            packet.udp_port = port;
+            packet.received_us = esp_timer_get_time();
+            packet.generation = s_generation.load();
+            read_hardware_timestamp(info, packet);
+            if (xQueueSend(s_queue, &packet, 0) != pdTRUE)
+                s_drops.fetch_add(1);
+        }
+
         esp_err_t ethernet_input(esp_eth_handle_t, uint8_t *buffer, uint32_t length, void *priv, void *info)
         {
             size_t type_offset = 12;
@@ -1653,10 +2255,29 @@ namespace ptp_tester
                 }
             }
             if (length < type_offset + 2 || read16(buffer + type_offset) != 0x88f7)
+            {
+                if (!vlan && length >= 34 && s_membership_snoop.load() &&
+                    std::memcmp(buffer + 6, s_membership_mac, 6) == 0 &&
+                    ((read16(buffer + 12) == 0x0800 && buffer[23] == 2) ||
+                     (read16(buffer + 12) == 0x86dd && length >= 54 && (buffer[20] == 0 || buffer[20] == 58))))
+                {
+                    Packet packet{};
+                    packet.wire_length = static_cast<uint16_t>(std::min<size_t>(length, sizeof(packet.wire)));
+                    packet.oversized = length > sizeof(packet.wire);
+                    std::memcpy(packet.wire, buffer, packet.wire_length);
+                    packet.received_us = esp_timer_get_time();
+                    packet.generation = s_generation.load();
+                    if (xQueueSend(s_queue, &packet, 0) != pdTRUE)
+                        s_drops.fetch_add(1);
+                }
+                if (!vlan && s_udp_snoop_families.load() != 0)
+                    snoop_udp(buffer, length, info);
                 return esp_netif_receive(static_cast<esp_netif_t *>(priv), buffer, length, nullptr);
+            }
             if (s_active.load() && mac_prefix(buffer + 6) == s_target_prefix.load() &&
                 read16(buffer + 10) == s_target_suffix.load() &&
-                (std::memcmp(buffer, MulticastMac, 6) == 0 || std::memcmp(buffer, s_local_mac, 6) == 0))
+                (std::memcmp(buffer, MulticastMac, 6) == 0 || std::memcmp(buffer, s_local_mac, 6) == 0 ||
+                 (s_peer_snoop.load() && std::memcmp(buffer, PeerMulticastMac, 6) == 0)))
             {
                 Packet packet{};
                 packet.length = static_cast<uint16_t>(std::min<size_t>(length, MaxFrameSize));
@@ -1665,20 +2286,7 @@ namespace ptp_tester
                 std::memcpy(packet.frame, buffer, packet.length);
                 packet.received_us = esp_timer_get_time();
                 packet.generation = s_generation.load();
-#if SOC_EMAC_IEEE1588V2_SUPPORTED
-                if (info != nullptr)
-                {
-                    const eth_mac_time_t timestamp = *static_cast<const eth_mac_time_t *>(info);
-                    if ((timestamp.seconds != 0 || timestamp.nanoseconds != 0) && timestamp.nanoseconds < 1000000000U)
-                    {
-                        packet.hardware_timestamp = true;
-                        packet.timestamp.seconds = timestamp.seconds;
-                        packet.timestamp.nanoseconds = timestamp.nanoseconds;
-                    }
-                }
-#else
-                (void)info;
-#endif
+                read_hardware_timestamp(info, packet);
                 if (xQueueSend(s_queue, &packet, 0) != pdTRUE)
                     s_drops.fetch_add(1);
             }
@@ -1692,6 +2300,23 @@ namespace ptp_tester
             {
                 s_active.store(false);
                 xSemaphoreGive(s_run_mutex);
+            }
+        };
+
+        struct TemporaryMacFilter
+        {
+            uint8_t address[6] = {};
+            bool installed = false;
+            bool add(const uint8_t *mac)
+            {
+                std::memcpy(address, mac, 6);
+                installed = esp_eth_ioctl(s_ethernet, ETH_CMD_ADD_MAC_FILTER, address) == ESP_OK;
+                return installed;
+            }
+            ~TemporaryMacFilter()
+            {
+                if (installed && esp_eth_ioctl(s_ethernet, ETH_CMD_DEL_MAC_FILTER, address) != ESP_OK)
+                    ESP_LOGW("ptp_tester", "Could not remove temporary multicast capture filter");
             }
         };
 
@@ -1743,6 +2368,26 @@ namespace ptp_tester
             }
         };
 
+        void describe_service_window(Evidence &evidence, const gnss_loss::PtpServiceWindow &window)
+        {
+            const auto relative = [&window](int64_t us)
+            { return static_cast<double>(us - window.timeline.confirmed_us) / 1000000; };
+            evidence.add("Times relative to fault confirmation: earliest/latest expiry=%.3f/%.3f s; pre-expiry Sync=%lu",
+                         relative(window.timeline.earliest_expiry()), relative(window.timeline.latest_expiry()),
+                         static_cast<unsigned long>(window.sync_count));
+            if (window.last_sync_us)
+                evidence.add("; first/last Sync=%.3f/%.3f s; longest gap=%.3f s ending at %.3f s; allowed gap=%.3f s",
+                             relative(window.first_sync_us), relative(window.last_sync_us),
+                             static_cast<double>(window.longest_gap_us) / 1000000, relative(window.longest_gap_end_us),
+                             static_cast<double>(window.maximum_gap_us) / 1000000);
+            if (window.interruption != gnss_loss::PtpServiceWindow::Interruption::None)
+                evidence.add("; continuity first broken at %.3f s", relative(window.interruption_us));
+            if (window.expiry_packets != 0)
+                evidence.add("; first post-expiry packet at %.3f s", relative(window.first_expiry_packet_us));
+            const char *reason = window.failure_reason();
+            evidence.add("; continuity result: %s. ", reason ? reason : "served until expiry");
+        }
+
         struct Session
         {
             const Config &config;
@@ -1766,7 +2411,8 @@ namespace ptp_tester
                 if (stop.load() || !s_link_up.load() || s_generation.load() != generation || s_drops.load() != drops)
                 {
                     interrupted = true;
-                    reason = stop.load() ? "cancelled" : s_drops.load() != drops ? "tester RX queue overflow" : "tester link/generation changed";
+                    reason = stop.load() ? "cancelled" : s_drops.load() != drops ? "tester RX queue overflow"
+                                                                                 : "tester link/generation changed";
                     return false;
                 }
                 return true;
@@ -1881,9 +2527,9 @@ namespace ptp_tester
                 if (valid_port_identity(master.source) &&
                     (std::memcmp(master.source, message.source, 10) != 0 ||
                      (message.type == 11 && (compare_rank(message, master).order != 0 ||
-                      message.flags != master.flags || message.utc_offset != master.utc_offset ||
-                      message.minor_version != master.minor_version || message.steps != master.steps ||
-                      message.log_interval != master.log_interval || message.time_source != master.time_source))))
+                                             message.flags != master.flags || message.utc_offset != master.utc_offset ||
+                                             message.minor_version != master.minor_version || message.steps != master.steps ||
+                                             message.log_interval != master.log_interval || message.time_source != master.time_source))))
                 {
                     interrupted = true;
                     reason = "selected DUT source/dataset/time properties changed; stable baseline no longer available";
@@ -2015,6 +2661,17 @@ namespace ptp_tester
             }
         };
 
+        bool verify_startup_restore(Session &session, Evidence &evidence)
+        {
+            session.rebase();
+            if (!session.learn(session.config.recovery_ms) || !session.control())
+                return false;
+            s_startup_restore.completed(true);
+            evidence.add("Previously interrupted startup fixture independently confirmed by fresh healthy PTP service. ");
+            session.rebase();
+            return true;
+        }
+
         Result observe(Session &session, Evidence &evidence, bool notify_observation = false)
         {
             auto observation = std::unique_ptr<Observation>(new (std::nothrow) Observation{});
@@ -2076,7 +2733,8 @@ namespace ptp_tester
                         if (message.type == 0)
                             continue;
                         const bool pending = std::any_of(observation->pending.begin(), observation->pending.end(),
-                            [&message](const Pair &pair) { return pair.occupied && pair.sequence == message.sequence; });
+                                                         [&message](const Pair &pair)
+                                                         { return pair.occupied && pair.sequence == message.sequence; });
                         if (!pending)
                             continue;
                     }
@@ -2108,8 +2766,7 @@ namespace ptp_tester
                 }
                 else if (message.type == 9)
                 {
-                    if (!outstanding || !in_window(packet.received_us, sent_us,
-                            sent_us + static_cast<int64_t>(session.config.response_window_ms) * 1000) ||
+                    if (!outstanding || !in_window(packet.received_us, sent_us, sent_us + static_cast<int64_t>(session.config.response_window_ms) * 1000) ||
                         !match_delay_response(message, session.master.source, session.master.minor_version, sequence, requester))
                     {
                         ++observation->unmatched;
@@ -2216,7 +2873,8 @@ namespace ptp_tester
                                           : classify_negative(before, after, response, expected, session.interrupted,
                                                               s_drops.load() - session.drops);
                 evidence.add("%s:%s(minor=%u expected-response=%u before=%u response=%u response-ICV-verified=%u after=%u); ",
-                             MutationNames[index], result == Result::Pass ? "pass" : result == Result::Fail ? "FAIL" : "CouldNotRun",
+                             MutationNames[index], result == Result::Pass ? "pass" : result == Result::Fail ? "FAIL"
+                                                                                                            : "CouldNotRun",
                              minor_version, expected, before, response, verified, after);
                 if (result == Result::CouldNotRun)
                     return result;
@@ -2226,11 +2884,13 @@ namespace ptp_tester
             if (authenticated)
                 evidence.add("Authenticated PTP-field probes were signed and self-verified before transmission; "
                              "version, TLV/declared-length, VLAN and Ethernet-padding cases are not covered because they cannot "
-                             "retain a valid Immediate Authentication message. RX-drops=%u. ", s_drops.load() - session.drops);
+                             "retain a valid Immediate Authentication message. RX-drops=%u. ",
+                             s_drops.load() - session.drops);
             else
                 evidence.add("Transport/short-frame cases are filtering observations, not parser-proven rejection; "
                              "short cases mutate declared PTP lengths, not physical Ethernet runt/FCS; packet generator required for those. "
-                             "TLV rejection is not authentication validation. RX-drops=%u. ", s_drops.load() - session.drops);
+                             "TLV rejection is not authentication validation. RX-drops=%u. ",
+                             s_drops.load() - session.drops);
             return session.protocol_fault && overall == Result::Pass ? Result::Fail : overall;
         }
 
@@ -2307,8 +2967,8 @@ namespace ptp_tester
                 next_us = end + interval;
                 if (record_evidence)
                     evidence.add("TX sequence=%u%s successful=[%lld,%lld] us; ", sequence,
-                                 !accepted ? " (unsupported interval; must not qualify/refresh)" :
-                                 fresh ? " (fresh)" : " (duplicate/backward/half-range)",
+                                 !accepted ? " (unsupported interval; must not qualify/refresh)" : fresh ? " (fresh)"
+                                                                                                         : " (duplicate/backward/half-range)",
                                  static_cast<long long>(begin), static_cast<long long>(end));
                 if (end - begin > schedule.allowance_us)
                 {
@@ -2355,7 +3015,7 @@ namespace ptp_tester
                     return false;
                 }
                 if (now_us >= next_probe && (!require_activity || (!outstanding &&
-                    deadline - now_us > static_cast<int64_t>(session.config.response_window_ms) * 1000)))
+                                                                   deadline - now_us > static_cast<int64_t>(session.config.response_window_ms) * 1000)))
                 {
                     uint8_t frame[60];
                     session.requester(identity);
@@ -2367,7 +3027,8 @@ namespace ptp_tester
                         return false;
                     outstanding = true;
                     next_probe = now_us + static_cast<int64_t>(std::max(session.config.request_interval_ms,
-                                                                 session.config.response_window_ms)) * 1000;
+                                                                        session.config.response_window_ms)) *
+                                              1000;
                 }
                 if (!session.pull(packet, std::min(deadline, now_us + 20000)))
                     continue;
@@ -2377,9 +3038,8 @@ namespace ptp_tester
                         return false;
                     continue;
                 }
-                const bool matched_delay = outstanding && in_window(packet.received_us, sent_us,
-                    sent_us + static_cast<int64_t>(session.config.response_window_ms) * 1000) &&
-                    match_delay_response(message, session.master.source, session.master.minor_version, sequence, identity);
+                const bool matched_delay = outstanding && in_window(packet.received_us, sent_us, sent_us + static_cast<int64_t>(session.config.response_window_ms) * 1000) &&
+                                           match_delay_response(message, session.master.source, session.master.minor_version, sequence, identity);
                 if (matched_delay)
                     outstanding = false;
                 if ((message.type == 11 || message.type == 0 || message.type == 8 || message.type == 9) &&
@@ -2424,8 +3084,7 @@ namespace ptp_tester
                 evidence.add("Healthy recovery unavailable: %s. ", session.reason);
                 return false;
             }
-            const bool healthy = service_window(session, std::min(deadline, esp_timer_get_time() +
-                                                 healthy_window_us(session.config)), 0, true);
+            const bool healthy = service_window(session, std::min(deadline, esp_timer_get_time() + healthy_window_us(session.config)), 0, true);
             evidence.add("Recovered fresh Announce+two-step+matching Delay=%u; first/last activity=%lld/%lld us. ",
                          healthy, static_cast<long long>(session.first_activity_us),
                          static_cast<long long>(session.last_activity_us));
@@ -2469,8 +3128,8 @@ namespace ptp_tester
             while (cleanup.healthy() && esp_timer_get_time() < s_foreign_cleanup.deadline_us)
                 cleanup.pull(packet, std::min(s_foreign_cleanup.deadline_us, esp_timer_get_time() + 20000));
             const bool recovered = cleanup.healthy() && recover_foreign(cleanup, evidence,
-                esp_timer_get_time() + static_cast<int64_t>(cleanup.config.recovery_ms) * 1000 +
-                healthy_window_us(cleanup.config));
+                                                                        esp_timer_get_time() + static_cast<int64_t>(cleanup.config.recovery_ms) * 1000 +
+                                                                            healthy_window_us(cleanup.config));
             evidence.add("cleanup healthy=%u%s. ", recovered,
                          recovered ? "" : "; dependent PTP tests blocked until a fresh healthy cleanup succeeds");
             s_foreign_cleanup.completed(recovered);
@@ -2548,8 +3207,9 @@ namespace ptp_tester
                     }
                     stream.duplicate_refresh = duplicates;
                     PhaseEvidence phase{PolicyPhase::Refresh, stream.schedule.last_end_us,
-                        stream.schedule.last_end_us + stream.schedule.lifetime_us * 2 + stream.interval +
-                        stream.schedule.allowance_us, stream.schedule.last_end_us};
+                                        stream.schedule.last_end_us + stream.schedule.lifetime_us * 2 + stream.interval +
+                                            stream.schedule.allowance_us,
+                                        stream.schedule.last_end_us};
                     session.progress(ranked ? "Ranked standby: allowance starts at second fresh Announce; refreshing >2 lifetimes"
                                             : "Legacy suppression: allowance starts at first Announce; refreshing >2 quiet periods");
                     const bool held = service_window(session, phase.deadline_us, stream.schedule.silence_after_us, false, &stream);
@@ -2567,15 +3227,14 @@ namespace ptp_tester
                         return Result::CouldNotRun;
                     session.progress("No-early-service bound, then bounded schedule-aware healthy recovery");
                     const bool quiet = service_window(session, stream.schedule.no_early_service_until(),
-                                                       stream.schedule.last_end_us, false);
+                                                      stream.schedule.last_end_us, false);
                     evidence.add("Expiry reference=[%lld,%lld] us no-early-before=%lld us quiet=%u. ",
                                  static_cast<long long>(stream.schedule.last_begin_us),
                                  static_cast<long long>(stream.schedule.last_end_us),
                                  static_cast<long long>(stream.schedule.no_early_service_until()), quiet);
                     if (!quiet)
                         return session.interrupted ? Result::CouldNotRun : Result::Fail;
-                    const bool resumed = recover_foreign(session, evidence, stream.schedule.cleanup_until() +
-                        static_cast<int64_t>(session.config.recovery_ms) * 1000 + healthy_us);
+                    const bool resumed = recover_foreign(session, evidence, stream.schedule.cleanup_until() + static_cast<int64_t>(session.config.recovery_ms) * 1000 + healthy_us);
                     return resumed ? Result::Pass : Result::CouldNotRun;
                 };
                 const Result baseline_cycle = cycle(false);
@@ -2624,7 +3283,7 @@ namespace ptp_tester
                     !service_window(session, changed.next_us, 0, true, nullptr, false) || !changed.send(session))
                     return session.interrupted ? Result::CouldNotRun : Result::Fail;
                 const bool standby = service_window(session, changed.schedule.silence_after_us + 1000000,
-                                                     changed.schedule.silence_after_us, false);
+                                                    changed.schedule.silence_after_us, false);
                 if (!standby)
                 {
                     evidence.add("Winning identity tie-break did not establish standby: %s. ", session.reason);
@@ -2712,9 +3371,9 @@ namespace ptp_tester
                         if (!stream.send(session))
                             return Result::CouldNotRun;
                         const bool observed = better
-                            ? service_window(session, stream.schedule.no_early_service_until(),
-                                             stream.schedule.silence_after_us, false)
-                            : service_window(session, esp_timer_get_time() + healthy_us, 0, true, &stream);
+                                                  ? service_window(session, stream.schedule.no_early_service_until(),
+                                                                   stream.schedule.silence_after_us, false)
+                                                  : service_window(session, esp_timer_get_time() + healthy_us, 0, true, &stream);
                         evidence.add("Expected=%s; observed=%u; silence-after=%lld us; no-early-before=%lld us; "
                                      "last-DUT-activity=%lld us; %s. ",
                                      better ? "standby until candidate expiry" : "continued healthy master service",
@@ -2795,8 +3454,8 @@ namespace ptp_tester
                     return Result::CouldNotRun;
 
                 const int64_t continuity_deadline = std::max(first.schedule.last_end_us, second.schedule.last_end_us) +
-                    first.schedule.allowance_us +
-                    static_cast<int64_t>(std::max(session.config.response_window_ms, session.config.processing_allowance_ms)) * 1000;
+                                                    first.schedule.allowance_us +
+                                                    static_cast<int64_t>(std::max(session.config.response_window_ms, session.config.processing_allowance_ms)) * 1000;
                 if (!service_window(session, continuity_deadline, 0, true, nullptr, false))
                 {
                     evidence.add("Distinct first Announces pooled into a qualified candidate: %s. ", session.reason);
@@ -2806,7 +3465,7 @@ namespace ptp_tester
                 if (!first.send(session))
                     return Result::CouldNotRun;
                 const int64_t quiet_deadline = first.schedule.silence_after_us +
-                    static_cast<int64_t>(std::max<uint32_t>(1000, session.config.response_window_ms)) * 1000;
+                                               static_cast<int64_t>(std::max<uint32_t>(1000, session.config.response_window_ms)) * 1000;
                 evidence.add("Source A second fresh Announce: source-A silence-after=%lld us; "
                              "source B remains unqualified with one fresh Announce. ",
                              static_cast<long long>(first.schedule.silence_after_us));
@@ -2817,8 +3476,7 @@ namespace ptp_tester
                     return session.interrupted ? Result::CouldNotRun : Result::Fail;
                 }
 
-                const bool resumed = recover_foreign(session, evidence, first.schedule.cleanup_until() +
-                    static_cast<int64_t>(session.config.recovery_ms) * 1000 + healthy_us);
+                const bool resumed = recover_foreign(session, evidence, first.schedule.cleanup_until() + static_cast<int64_t>(session.config.recovery_ms) * 1000 + healthy_us);
                 if (!resumed)
                     return Result::CouldNotRun;
                 evidence.add("Source-port qualification remained isolated; source B's first Announce neither pooled with "
@@ -2927,7 +3585,7 @@ namespace ptp_tester
                                  static_cast<long long>(original_expiry),
                                  static_cast<long long>(stream.schedule.no_early_service_until()));
                     if (!service_window(session, stream.schedule.no_early_service_until(),
-                                         stream.schedule.silence_after_us, false))
+                                        stream.schedule.silence_after_us, false))
                     {
                         evidence.add("Premature service before accepted-sequence expiry: %s. ", session.reason);
                         return contradiction();
@@ -2936,10 +3594,10 @@ namespace ptp_tester
                     {
                         // Recovery must precede even the earliest expiry of a wrongly accepted update.
                         const int64_t deadline = update_begin + stream.schedule.lifetime_us -
-                            stream.schedule.allowance_us;
+                                                 stream.schedule.allowance_us;
                         session.rebase();
                         const int64_t learn_us = deadline - esp_timer_get_time() -
-                            static_cast<int64_t>(session.config.response_window_ms) * 1000;
+                                                 static_cast<int64_t>(session.config.response_window_ms) * 1000;
                         if (learn_us <= 1000)
                         {
                             evidence.add("Tester missed the no-refresh discrimination deadline. ");
@@ -2956,8 +3614,7 @@ namespace ptp_tester
                         if (!recovered)
                             return contradiction();
                     }
-                    else if (!recover_foreign(session, evidence, stream.schedule.cleanup_until() +
-                              static_cast<int64_t>(session.config.recovery_ms) * 1000 + healthy_us))
+                    else if (!recover_foreign(session, evidence, stream.schedule.cleanup_until() + static_cast<int64_t>(session.config.recovery_ms) * 1000 + healthy_us))
                         return Result::CouldNotRun;
 
                     if (!cleanup_foreign(session, evidence))
@@ -2992,7 +3649,7 @@ namespace ptp_tester
             {
                 const int64_t now_us = esp_timer_get_time();
                 if (now_us >= next_probe && deadline - now_us >
-                    static_cast<int64_t>(session.config.response_window_ms) * 1000)
+                                                static_cast<int64_t>(session.config.response_window_ms) * 1000)
                 {
                     uint8_t frame[60];
                     session.requester(identity);
@@ -3004,7 +3661,8 @@ namespace ptp_tester
                         return false;
                     outstanding = true;
                     next_probe = now_us + static_cast<int64_t>(std::max(session.config.request_interval_ms,
-                                                                      session.config.response_window_ms)) * 1000;
+                                                                        session.config.response_window_ms)) *
+                                              1000;
                 }
                 if (!session.pull(packet, std::min(deadline, now_us + 20000)))
                     continue;
@@ -3016,13 +3674,13 @@ namespace ptp_tester
                     Pair completed{};
                     paired = match_pair(pairs, message, packet, completed) || paired;
                 }
-                delay = delay || (outstanding && in_window(packet.received_us, sent_us,
-                    sent_us + static_cast<int64_t>(session.config.response_window_ms) * 1000) &&
-                    match_delay_response(message, session.master.source, session.master.minor_version, sequence, identity));
+                delay = delay || (outstanding && in_window(packet.received_us, sent_us, sent_us + static_cast<int64_t>(session.config.response_window_ms) * 1000) &&
+                                  match_delay_response(message, session.master.source, session.master.minor_version, sequence, identity));
                 if (announce && paired && delay)
                 {
                     evidence.add("Bounded recovery: fresh Announce+two-step+matching Delay before %lld us; "
-                                 "first/last activity=%lld/%lld us. ", static_cast<long long>(deadline),
+                                 "first/last activity=%lld/%lld us. ",
+                                 static_cast<long long>(deadline),
                                  static_cast<long long>(session.first_activity_us),
                                  static_cast<long long>(session.last_activity_us));
                     return session.healthy() && !session.protocol_fault;
@@ -3115,7 +3773,8 @@ namespace ptp_tester
 
                     const int64_t old_expiry = stream.schedule.no_early_service_until();
                     if (esp_timer_get_time() + timing.recovery_us + timing.check_us +
-                        2 * stream.schedule.allowance_us >= old_expiry)
+                            2 * stream.schedule.allowance_us >=
+                        old_expiry)
                     {
                         evidence.add("Tester missed the pre-expiry dataset-release discrimination window. ");
                         return Result::CouldNotRun;
@@ -3128,7 +3787,7 @@ namespace ptp_tester
                                  "strictly before original expiry=%lld us. ",
                                  static_cast<long long>(recovery_deadline), static_cast<long long>(old_expiry));
                     const bool recovered = recover_interval(session, evidence, recovery_deadline) &&
-                        service_window(session, esp_timer_get_time() + timing.check_us, 0, true, nullptr, false);
+                                           service_window(session, esp_timer_get_time() + timing.check_us, 0, true, nullptr, false);
                     if (esp_timer_get_time() >= old_expiry)
                     {
                         evidence.add("Tester overran original expiry; dataset release is inconclusive. ");
@@ -3452,7 +4111,7 @@ namespace ptp_tester
                 session.progress("Qualified standby: observing bounded simultaneous IPv4 / IPv6 NTP load");
                 session.config.observation(true, session.config.context);
                 const int64_t end = esp_timer_get_time() +
-                    (static_cast<int64_t>(session.config.observation_ms) + session.config.response_window_ms) * 1000;
+                                    (static_cast<int64_t>(session.config.observation_ms) + session.config.response_window_ms) * 1000;
                 const bool held = service_window(session, end, stream.schedule.silence_after_us, false, &stream);
                 session.config.observation(false, session.config.context);
                 if (!held)
@@ -3527,8 +4186,8 @@ namespace ptp_tester
                                          scenario.supported ? scenario.logarithm : 4);
                     const bool rejected = ranked && !scenario.supported;
                     evidence.add("Probe logInterval=%d expected=%s. ", scenario.logarithm,
-                                 rejected ? "rejected without qualification/refresh" :
-                                 ranked ? "interval-derived lifetime" : "fixed-timeout suppression");
+                                 rejected ? "rejected without qualification/refresh" : ranked ? "interval-derived lifetime"
+                                                                                              : "fixed-timeout suppression");
                     set_foreign_dataset(stream.frame, candidate, scenario.logarithm);
                     if (!stream.send_sequence(session, 100, !rejected))
                         return Result::CouldNotRun;
@@ -3575,7 +4234,7 @@ namespace ptp_tester
                         if (!stream.send_sequence(session, 104, false))
                             return Result::CouldNotRun;
                         recovery_deadline = std::min(recovery_deadline,
-                            update_begin + stream.schedule.lifetime_us - stream.schedule.allowance_us);
+                                                     update_begin + stream.schedule.lifetime_us - stream.schedule.allowance_us);
                         evidence.add("Fresh unsupported update must not shorten/extend original expiry=%lld us; "
                                      "no-refresh recovery deadline=%lld us. ",
                                      static_cast<long long>(original_expiry), static_cast<long long>(recovery_deadline));
@@ -3694,7 +4353,8 @@ namespace ptp_tester
                                                                    s_drops.load() - session.drops, session.protocol_fault);
                 evidence.add("%s: %s (signed controls=%u/%u; response=%u; expected=%u; response ICV verified=%u). ",
                              policy_test ? (index == 0 ? "unsigned-v2.0-policy" : "unsigned-v2.1-policy") : AuthMutationNames[index],
-                             result == Result::Pass ? "pass" : result == Result::CouldNotRun ? "CouldNotRun" : "FAIL",
+                             result == Result::Pass ? "pass" : result == Result::CouldNotRun ? "CouldNotRun"
+                                                                                             : "FAIL",
                              before, after, response, expected, verified);
                 if (result == Result::CouldNotRun)
                     return result;
@@ -3961,15 +4621,17 @@ namespace ptp_tester
             const bool wire = service_window(session, esp_timer_get_time() + healthy_window_us(session.config), 0, true);
             evidence.add("Effective outgoing=unsigned v2.0; Announce/Sync/Follow_Up/Delay_Resp require base "
                          "messageLength=64/44/44/54, legacy control=5/0/2/3 and no TLV; Ethernet padding ignored. "
-                         "Complete periodic and Delay wire window=%u. ", wire);
+                         "Complete periodic and Delay wire window=%u. ",
+                         wire);
             if (!wire)
                 return session.interrupted ? Result::CouldNotRun : Result::Fail;
             const Result measured = observe(session, evidence);
             const bool after = session.control();
             evidence.add("Unsigned hardware-timestamped exchange after-control=%u; "
-                         "unsigned time is not authenticated time; no follower LOCKED/servo claim. ", after);
-            return session.interrupted ? Result::CouldNotRun :
-                   measured == Result::Pass && (!after || session.protocol_fault) ? Result::Fail : measured;
+                         "unsigned time is not authenticated time; no follower LOCKED/servo claim. ",
+                         after);
+            return session.interrupted ? Result::CouldNotRun : measured == Result::Pass && (!after || session.protocol_fault) ? Result::Fail
+                                                                                                                              : measured;
         }
 
         Result optional_signed_rejection(Session &session, Evidence &evidence)
@@ -4008,7 +4670,7 @@ namespace ptp_tester
                 for (AuthMutation mutation : KeylessProbes)
                 {
                     const char *label = mutation == AuthMutation::Count ? "synthetic-valid-signature"
-                        : AuthMutationNames[static_cast<size_t>(mutation)];
+                                                                        : AuthMutationNames[static_cast<size_t>(mutation)];
                     if (!session.control())
                     {
                         evidence.add("Unsigned before-control unavailable for %s: %s. ", label, session.reason);
@@ -4044,10 +4706,10 @@ namespace ptp_tester
                     }
                     const bool after = session.control();
                     const Result delay_result = classify_authenticated_probe(true, after, response, false, false,
-                        session.interrupted, s_drops.load() - session.drops, session.protocol_fault);
+                                                                             session.interrupted, s_drops.load() - session.drops, session.protocol_fault);
                     evidence.add("\n%s signed Delay_Req: response=%u (expected 0); unsigned controls=1/%u; result=%s. ",
-                                 label, response, after, delay_result == Result::Pass ? "pass" :
-                                 delay_result == Result::Fail ? "FAIL" : "CouldNotRun");
+                                 label, response, after, delay_result == Result::Pass ? "pass" : delay_result == Result::Fail ? "FAIL"
+                                                                                                                              : "CouldNotRun");
                     if (delay_result != Result::Pass)
                     {
                         evidence.add("Probe/control observation: %s. ", session.reason);
@@ -4071,8 +4733,7 @@ namespace ptp_tester
                             evidence.add("CouldNotRun: signed Announce probe transmit failed: %s. ", session.reason);
                             return Result::CouldNotRun;
                         }
-                        const bool continued = service_window(session, esp_timer_get_time() +
-                            healthy_window_us(session.config), 0, true);
+                        const bool continued = service_window(session, esp_timer_get_time() + healthy_window_us(session.config), 0, true);
                         evidence.add("%s better signed Announce %u/2: unsigned Announce/two-step/Delay continuity=%u. ",
                                      label, count + 1, continued);
                         if (!continued)
@@ -4133,10 +4794,11 @@ namespace ptp_tester
             }
             const bool after = session.control();
             const Result result = classify_authenticated_probe(before, after, response, verified, expected,
-                session.interrupted, s_drops.load() - session.drops, session.protocol_fault);
+                                                               session.interrupted, s_drops.load() - session.drops, session.protocol_fault);
             evidence.add("%s: response=%u expected=%u verified=%u signed controls=%u/%u result=%s. ",
                          label, response, expected, verified, before, after,
-                         result == Result::Pass ? "pass" : result == Result::Fail ? "FAIL" : "CouldNotRun");
+                         result == Result::Pass ? "pass" : result == Result::Fail ? "FAIL"
+                                                                                  : "CouldNotRun");
             return result;
         }
 
@@ -4156,7 +4818,7 @@ namespace ptp_tester
             {
                 s_active.store(false);
                 const bool accepted = session.config.assist(phase, restoration, session.stop,
-                                                             session.config.context, nullptr, nullptr);
+                                                            session.config.context, nullptr, nullptr);
                 s_active.store(true);
                 return accepted && session.healthy();
             };
@@ -4278,8 +4940,9 @@ namespace ptp_tester
                     if (!session.send(frame, sizeof(frame), &transmit))
                         return false;
                     next_probe_us = esp_timer_get_time() +
-                        static_cast<int64_t>(std::max(session.config.request_interval_ms,
-                                                      session.config.response_window_ms)) * 1000;
+                                    static_cast<int64_t>(std::max(session.config.request_interval_ms,
+                                                                  session.config.response_window_ms)) *
+                                        1000;
                 }
                 Packet packet{};
                 const int64_t deadline = esp_timer_get_time() + 20000;
@@ -4355,11 +5018,10 @@ namespace ptp_tester
                 evidence.add("Continuous startup observation interrupted: %s. ", session.reason);
                 return Result::CouldNotRun;
             }
-            const bool recovered = recover_foreign(session, evidence, esp_timer_get_time() +
-                static_cast<int64_t>(session.config.recovery_ms) * 1000 + healthy_window_us(session.config));
+            const bool recovered = recover_foreign(session, evidence, esp_timer_get_time() + static_cast<int64_t>(session.config.recovery_ms) * 1000 + healthy_window_us(session.config));
             s_startup_restore.completed(recovered);
             const Result result = classify_startup_reference(monitor.lower_bound_us, upper_bound, listening,
-                monitor.first_service_us, recovered, session.interrupted || session.stop.load());
+                                                             monitor.first_service_us, recovered, session.interrupted || session.stop.load());
             evidence.add("Operator-instrumented worker-start bounds=[%lld,%lld] us; listening=%lld us; "
                          "first observed service=%lld us; service packets=%lu; healthy post-control=%u. "
                          "The acknowledgement is an upper bound, not an exact worker timestamp; activity in the "
@@ -4411,8 +5073,9 @@ namespace ptp_tester
                     if (!session.send(frame, sizeof(frame), &transmit))
                         return false;
                     next_probe_us = esp_timer_get_time() +
-                        static_cast<int64_t>(std::max(session.config.request_interval_ms,
-                                                      session.config.response_window_ms)) * 1000;
+                                    static_cast<int64_t>(std::max(session.config.request_interval_ms,
+                                                                  session.config.response_window_ms)) *
+                                        1000;
                 }
                 Packet packet{};
                 const int64_t deadline = esp_timer_get_time() + 20000;
@@ -4476,9 +5139,9 @@ namespace ptp_tester
         {
             const Result outcome = [&]() -> Result
             {
-                const char *fault = test == Test::StandbyPpsRecovery ? "PPS" :
-                                    test == Test::StandbyLinkRecovery ? "server link" :
-                                    test == Test::StandbyRestartRecovery ? "restart" : "GNSS";
+                const char *fault = test == Test::StandbyPpsRecovery ? "PPS" : test == Test::StandbyLinkRecovery  ? "server link"
+                                                                           : test == Test::StandbyRestartRecovery ? "restart"
+                                                                                                                  : "GNSS";
                 IntervalTiming timing{};
                 if (!standby_timing(session.config, timing))
                 {
@@ -4528,33 +5191,50 @@ namespace ptp_tester
                     return Result::CouldNotRun;
                 }
                 evidence.add("Scope: controlled %s loss/restart and restoration; tester Ethernet link remains connected. "
-                             "Operator verifies the DUT fault and fresh qualification; silence alone does not prove a fault. "
+                             "%s; silence alone does not prove a fault. "
                              "Fresh foreign Announces continue %s; refresh=%lld us poll budget=%lld us. ",
-                             fault, expire_unqualified ? "through the fault prompt" : "during both prompts",
+                             fault, session.config.automated_assist ? "The tester commands fixture path switches; internal DUT fault and fresh qualification are not independently verified" : "Operator verifies the DUT fault and fresh qualification",
+                             expire_unqualified                ? (session.config.automated_assist ? "through the DUT withdrawal limit after the fixture fault" : "through the fault prompt")
+                             : session.config.automated_assist ? "during both fixture phases"
+                                                               : "during both prompts",
                              static_cast<long long>(stream.interval), static_cast<long long>(StandbyPollBudgetUs));
+                if (session.config.automated_assist && test == Test::StandbyRestartRecovery)
+                    evidence.add("Restart is by carrier-fed DUT power interruption, not an OTA update. ");
                 if (expire_unqualified || ntp_holdover)
                     s_timing_restore.begin(session.config);
                 const bool injected = session.config.assist(test, false, session.stop,
-                    session.config.context, StandbyMonitor::assist_poll, &monitor);
-                monitor.record("Fault injection prompt completed");
+                                                            session.config.context, StandbyMonitor::assist_poll, &monitor);
+                monitor.record(session.config.automated_assist ? "Fixture fault-injection phase completed" : "Fault injection prompt completed");
                 if (!injected)
                 {
-                    evidence.add("%s fault not acknowledged; restore the DUT manually if changed. ", fault);
+                    evidence.add("%s fault %s; %s ", fault,
+                                 session.config.automated_assist ? "fixture phase not completed" : "not acknowledged",
+                                 session.config.automated_assist ? "Verify the DUT and fixture before retrying." : "Restore the DUT manually if changed.");
+                    if (expire_unqualified || ntp_holdover)
+                    {
+                        // The fault was never confirmed, so dependent PTP tests are not blocked by an unknown fixture state.
+                        s_timing_restore.completed(true);
+                        evidence.add("Timing-restoration lock released because the fault was not confirmed%s. ",
+                                     session.config.automated_assist ? "; fixture relays are restored at test end" : "");
+                    }
                     return Result::CouldNotRun;
                 }
                 const int64_t withdrawal = (static_cast<int64_t>(session.config.withdrawal_ms) +
-                                            session.config.processing_allowance_ms) * 1000;
+                                            session.config.processing_allowance_ms) *
+                                           1000;
                 if (ntp_holdover)
                 {
-                    session.progress("Operator-confirmed NTP holdover: observing bounded load while PTP remains in standby");
+                    session.progress(session.config.automated_assist
+                                         ? "Tester-confirmed NTP holdover: observing bounded load while PTP remains in standby"
+                                         : "Operator-confirmed NTP holdover: observing bounded load while PTP remains in standby");
                     session.config.observation(true, session.config.context);
                     const int64_t end = esp_timer_get_time() +
-                        (static_cast<int64_t>(session.config.observation_ms) + session.config.response_window_ms) * 1000;
+                                        (static_cast<int64_t>(session.config.observation_ms) + session.config.response_window_ms) * 1000;
                     const bool observed = monitor.wait_until(end);
                     session.config.observation(false, session.config.context);
                     monitor.record("NTP holdover load completed");
                     const bool restored = session.config.assist(test, true, session.stop, session.config.context,
-                        session.interrupted ? nullptr : StandbyMonitor::assist_poll, &monitor);
+                                                                session.interrupted ? nullptr : StandbyMonitor::assist_poll, &monitor);
                     if (!restored || !observed || !session.healthy())
                     {
                         evidence.add("Holdover observation or GNSS restoration incomplete; restore the DUT and rerun before dependent PTP tests. ");
@@ -4565,9 +5245,9 @@ namespace ptp_tester
                     if (!monitor.wait_until(esp_timer_get_time() + hold) || !stream.send(session))
                         return Result::CouldNotRun;
                     const bool recovered = service_window(session, stream.schedule.no_early_service_until(),
-                                                           stream.schedule.silence_after_us, false) &&
-                        recover_interval(session, evidence, stream.schedule.cleanup_until() + timing.recovery_us) &&
-                        session.control();
+                                                          stream.schedule.silence_after_us, false) &&
+                                           recover_interval(session, evidence, stream.schedule.cleanup_until() + timing.recovery_us) &&
+                                           session.control();
                     s_timing_restore.completed(recovered);
                     if (!recovered)
                     {
@@ -4575,19 +5255,35 @@ namespace ptp_tester
                                      session.reason);
                         return Result::CouldNotRun;
                     }
-                    evidence.add("Operator independently confirmed GNSS loss and legitimate NTP holdover; "
+                    evidence.add("%s; "
                                  "the concurrent NTP worker reports IPv4/IPv6 response and authentication evidence. "
                                  "PTP remained in standby through restoration, then recovered after candidate expiry. "
-                                 "No internal holdover-state or external time-accuracy claim is inferred from packets. ");
+                                 "No internal holdover-state or external time-accuracy claim is inferred from packets. ",
+                                 session.config.automated_assist
+                                     ? "Tester removed GNSS UART and PPS, confirmed NTP holdover on the wire (stratum 1, LI 0, rising root dispersion after the PPS-loss timeout) and NTP requalification after restoration"
+                                     : "Operator independently confirmed GNSS loss and legitimate NTP holdover");
                     return monitor.violated ? Result::Fail : Result::Pass;
                 }
                 if (expire_unqualified)
                 {
+                    if (session.config.automated_assist)
+                    {
+                        // Wire silence cannot show qualification loss, so keep the candidate fresh through the DUT withdrawal bound.
+                        session.progress("Fixture GNSS UART opened: refreshing the foreign master through the DUT withdrawal limit");
+                        if (!monitor.wait_until(esp_timer_get_time() + withdrawal))
+                        {
+                            evidence.add("Standby refresh interrupted before the DUT withdrawal limit: %s. ", session.reason);
+                            return Result::CouldNotRun;
+                        }
+                        monitor.record("Fixture fault held through the DUT withdrawal limit");
+                    }
                     const int64_t expiry_deadline = std::max(stream.schedule.cleanup_until(),
-                        esp_timer_get_time() + withdrawal) +
-                        static_cast<int64_t>(session.config.processing_allowance_ms) * 1000;
-                    evidence.add("Foreign refresh stopped while independently confirmed unqualified; "
+                                                             esp_timer_get_time() + withdrawal) +
+                                                    static_cast<int64_t>(session.config.processing_allowance_ms) * 1000;
+                    evidence.add("Foreign refresh stopped while %s; "
                                  "last TX=[%lld,%lld] us; expiry observation ends=%lld us. ",
+                                 session.config.automated_assist ? "GNSS UART remains disconnected after the DUT withdrawal limit"
+                                                                 : "independently confirmed unqualified",
                                  static_cast<long long>(stream.schedule.last_begin_us),
                                  static_cast<long long>(stream.schedule.last_end_us),
                                  static_cast<long long>(expiry_deadline));
@@ -4595,42 +5291,70 @@ namespace ptp_tester
                     const bool silent = service_window(session, expiry_deadline,
                                                        stream.schedule.silence_after_us, false);
                     const bool restored = session.config.assist(test, true, session.stop,
-                                                                 session.config.context, nullptr, nullptr);
+                                                                session.config.context, nullptr, nullptr);
                     if (!restored || !session.healthy())
                     {
                         evidence.add("Timing restoration or observation incomplete; restore GNSS and rerun this test before dependent PTP tests. ");
                         return Result::CouldNotRun;
                     }
-                    session.progress("Timing restored: checking for service immediately, without an assumed new listening delay");
-                    const bool recovered = recover_interval(session, evidence,
-                        esp_timer_get_time() + timing.recovery_us) && session.control();
+                    session.progress(session.config.automated_assist
+                                         ? "Fixture GNSS UART restored: allowing requalification within the recovery limit"
+                                         : "Timing restored: checking for service immediately, without an assumed new listening delay");
+                    const int64_t recovery_deadline = esp_timer_get_time() +
+                                                      (session.config.automated_assist
+                                                           ? std::max(timing.recovery_us, static_cast<int64_t>(session.config.recovery_ms) * 1000)
+                                                           : timing.recovery_us);
+                    const bool recovered = recover_interval(session, evidence, recovery_deadline) &&
+                                           session.control();
                     s_timing_restore.completed(recovered);
                     if (!recovered)
                     {
                         evidence.add("Fresh post-qualification control unavailable; timing restoration remains unresolved: %s. ", session.reason);
                         return Result::CouldNotRun;
                     }
-                    evidence.add("Candidate expiry while unqualified: silence=%u; bounded immediate recovery=1. "
-                                 "The operator must confirm unqualified timing and no worker/generation reset throughout; "
-                                 "wire behavior alone cannot prove internal table removal. ", silent);
-                    return session.interrupted ? Result::CouldNotRun : silent && !monitor.violated ? Result::Pass : Result::Fail;
+                    evidence.add("Candidate expiry while unqualified: silence=%u; bounded %s recovery=1. %s"
+                                 "wire behavior alone cannot prove internal table removal. ",
+                                 silent, session.config.automated_assist ? "post-restoration" : "immediate",
+                                 session.config.automated_assist
+                                     ? "Fixture mode: GNSS qualification loss is inferred from the DUT withdrawal limit, requalification time is not "
+                                       "observable while PTP is silent, so recovery is bounded by the configured recovery limit; "
+                                       "the absence of a worker/generation reset is not independently verified; "
+                                     : "The operator must confirm unqualified timing and no worker/generation reset throughout; ");
+                    return session.interrupted ? Result::CouldNotRun : silent && !monitor.violated ? Result::Pass
+                                                                                                   : Result::Fail;
                 }
-                session.progress("Fault acknowledged: maintaining foreign-master refresh and quiet service");
+                session.progress(session.config.automated_assist
+                                     ? "Fixture fault commanded: maintaining foreign-master refresh and quiet service"
+                                     : "Fault acknowledged: maintaining foreign-master refresh and quiet service");
                 const bool fault_observed = monitor.wait_until(esp_timer_get_time() + withdrawal +
-                    static_cast<int64_t>(session.config.timeout_ms) * 1000);
+                                                               static_cast<int64_t>(session.config.timeout_ms) * 1000);
                 monitor.record("Fault observation completed");
                 const bool restored = session.config.assist(test, true, session.stop,
-                    session.config.context, session.interrupted ? nullptr : StandbyMonitor::assist_poll, &monitor);
-                monitor.record("Restoration prompt completed");
+                                                            session.config.context, session.interrupted ? nullptr : StandbyMonitor::assist_poll, &monitor);
+                monitor.record(session.config.automated_assist ? "Fixture restoration phase completed" : "Restoration prompt completed");
                 if (!restored || !fault_observed || !session.healthy())
                 {
-                    evidence.add("Fresh GNSS/PPS qualification not acknowledged or observation interrupted; "
-                                 "restore the DUT manually if necessary. ");
+                    evidence.add("%s or observation interrupted; %s ",
+                                 session.config.automated_assist ? "Fixture restoration not completed or fresh GNSS/PPS qualification not verified"
+                                                                 : "Fresh GNSS/PPS qualification not acknowledged",
+                                 session.config.automated_assist ? "Verify the DUT and fixture before retrying." : "Restore the DUT manually if necessary.");
                     return Result::CouldNotRun;
                 }
-                session.progress("DUT restored: PTP must remain in standby while the foreign master stays active");
-                const int64_t hold = std::max({static_cast<int64_t>(session.config.observation_ms) * 1000,
-                                               2 * stream.schedule.lifetime_us, healthy_window_us(session.config)});
+                session.progress(session.config.automated_assist
+                                     ? "Fixture GPIO commanded to restore path: PTP must remain in standby while the foreign master stays active"
+                                     : "DUT restored: PTP must remain in standby while the foreign master stays active");
+                int64_t hold = std::max({static_cast<int64_t>(session.config.observation_ms) * 1000,
+                                         2 * stream.schedule.lifetime_us, healthy_window_us(session.config)});
+                const bool power_cycle = session.config.automated_assist && test == Test::StandbyRestartRecovery;
+                if (power_cycle)
+                {
+                    // The DUT must boot and requalify GNSS/PPS while the better candidate is still active; otherwise the
+                    // standby phase observes an unpowered DUT and recovery is judged before startup can finish.
+                    hold = std::max(hold, static_cast<int64_t>(session.config.recovery_ms) * 1000);
+                    evidence.add("Post-restoration foreign refresh spans the %lu ms recovery limit so DUT boot and GNSS/PPS "
+                                 "requalification occur while the better candidate remains active. ",
+                                 static_cast<unsigned long>(session.config.recovery_ms));
+                }
                 if (!monitor.wait_until(esp_timer_get_time() + hold))
                     return Result::CouldNotRun;
                 monitor.record("Post-restoration standby completed");
@@ -4640,18 +5364,28 @@ namespace ptp_tester
                              static_cast<long long>(stream.schedule.no_early_service_until()),
                              static_cast<long long>(stream.schedule.cleanup_until() + timing.recovery_us));
                 session.progress("Foreign master withdrawn: verifying no early service and bounded healthy recovery");
-                if (!service_window(session, stream.schedule.no_early_service_until(),
-                                    stream.schedule.silence_after_us, false) ||
-                    !recover_interval(session, evidence, stream.schedule.cleanup_until() + timing.recovery_us))
+                const bool quiet = service_window(session, stream.schedule.no_early_service_until(),
+                                                  stream.schedule.silence_after_us, false);
+                const bool recovered = quiet &&
+                                       recover_interval(session, evidence, stream.schedule.cleanup_until() + timing.recovery_us);
+                const Result restoration = classify_standby_restoration(test, session.config,
+                                                                        monitor.violated || !quiet || session.protocol_fault,
+                                                                        recovered, session.first_activity_us != 0);
+                if (!recovered)
                 {
-                    evidence.add("Standby expiry/recovery contradicted: %s. ", session.reason);
-                    return session.interrupted ? Result::CouldNotRun : Result::Fail;
+                    if (restoration == Result::CouldNotRun && !session.interrupted)
+                        evidence.add("Standby recovery inconclusive: no DUT service by the interval-policy deadline, "
+                                     "and the power relay does not confirm boot or fresh PTP timing qualification. "
+                                     "Verify DUT readiness independently and repeat. ");
+                    else
+                        evidence.add("Standby expiry/recovery contradicted: %s. ", session.reason);
+                    return session.interrupted ? Result::CouldNotRun : restoration;
                 }
                 evidence.add("%s standby interaction complete: post-restoration hold=%lld us; violations=%lu. "
                              "Continued injection spans any worker restart/listening interval; on-wire silence does not "
                              "prove internal candidate clearing or old-generation queue handling. ",
                              fault, static_cast<long long>(hold), static_cast<unsigned long>(monitor.unexpected));
-                return monitor.violated ? Result::Fail : Result::Pass;
+                return restoration;
             }();
             const bool cleaned = cleanup_foreign(session, evidence);
             return classify_foreign(outcome, cleaned, session.interrupted, session.stop.load());
@@ -4666,12 +5400,16 @@ namespace ptp_tester
                 evidence.add("Healthy pre-fault control unavailable; fault not requested. ");
                 return Result::CouldNotRun;
             }
+            if (session.config.automated_assist && test == Test::RestartRecovery)
+                evidence.add("Restart is by carrier-fed DUT power interruption, not an OTA update. ");
             s_active.store(false);
             const bool injected = session.config.assist(test, false, session.stop, session.config.context, nullptr, nullptr);
             s_active.store(true);
             if (!injected)
             {
-                evidence.add("Fault injection not acknowledged; missing operator/fixture prerequisite. ");
+                evidence.add(session.config.automated_assist
+                                 ? "Fixture fault-injection phase not completed; verify the DUT and fixture before retrying. "
+                                 : "Fault injection not acknowledged; missing operator/fixture prerequisite. ");
                 return Result::CouldNotRun;
             }
             if (!session.healthy())
@@ -4681,20 +5419,31 @@ namespace ptp_tester
             }
             session.rebase();
             const int64_t acknowledged = esp_timer_get_time();
-            const int64_t withdrawal_deadline = acknowledged +
-                (static_cast<int64_t>(session.config.withdrawal_ms) + session.config.processing_allowance_ms) * 1000;
+            const int64_t withdrawal_us = test == Test::PpsRecovery
+                                              ? gnss_loss::pps_withdrawal_bound_us(session.config.withdrawal_ms, session.config.holdover_seconds)
+                                              : static_cast<int64_t>(session.config.withdrawal_ms) * 1000;
+            if (test == Test::PpsRecovery)
+                evidence.add("PPS-only loss permits configured PTP L2 holdover=%lu s after the 3.5 s PPS-loss timeout. ",
+                             static_cast<unsigned long>(session.config.holdover_seconds));
+            const int64_t withdrawal_deadline = acknowledged + withdrawal_us +
+                                                static_cast<int64_t>(session.config.processing_allowance_ms) * 1000;
             const int64_t silence_end = withdrawal_deadline + static_cast<int64_t>(session.config.timeout_ms) * 1000;
-            session.progress("Fault acknowledged: waiting configured qualification withdrawal bound then observing silence");
+            session.progress(session.config.automated_assist
+                                 ? "Fixture fault commanded: waiting for the effective withdrawal bound then observing silence"
+                                 : "Fault acknowledged: waiting for the effective withdrawal bound then observing silence");
             const bool withdrawn = service_window(session, silence_end, withdrawal_deadline, false);
-            evidence.add("fault=%u acknowledged; withdrawal-bound=%u ms allowance=%u ms silent-window=%u ms withdrawn=%u; ",
-                         static_cast<unsigned>(test), session.config.withdrawal_ms, session.config.processing_allowance_ms,
+            evidence.add("fault=%u %s; withdrawal-bound=%lld ms allowance=%u ms silent-window=%u ms withdrawn=%u; ",
+                         static_cast<unsigned>(test), session.config.automated_assist ? "fixture GPIO switched" : "acknowledged",
+                         static_cast<long long>(withdrawal_us / 1000), session.config.processing_allowance_ms,
                          session.config.timeout_ms, withdrawn);
             s_active.store(false);
             const bool restored = session.config.assist(test, true, session.stop, session.config.context, nullptr, nullptr);
             s_active.store(true);
             if (!restored)
             {
-                evidence.add("Restoration and fresh GNSS/PPS qualification not acknowledged. ");
+                evidence.add(session.config.automated_assist
+                                 ? "Fixture restoration not completed; fresh GNSS/PPS qualification is not verified. "
+                                 : "Restoration and fresh GNSS/PPS qualification not acknowledged. ");
                 return Result::CouldNotRun;
             }
             if (!session.healthy())
@@ -4707,7 +5456,8 @@ namespace ptp_tester
             int64_t announce_interval = 0;
             interval_us(session.config.policy.log_announce_interval, announce_interval);
             const uint32_t listening_ms = session.config.policy.selection == SelectionMode::Ranked
-                ? static_cast<uint32_t>(announce_interval * 2 / 1000) : 0;
+                                              ? static_cast<uint32_t>(announce_interval * 2 / 1000)
+                                              : 0;
             evidence.add("Ranked restart-listening allowance=%u ms, separate from GNSS/PPS withdrawal=%u ms. ",
                          listening_ms, session.config.withdrawal_ms);
             if (!session.learn(session.config.recovery_ms + listening_ms) || !session.control())
@@ -4716,13 +5466,368 @@ namespace ptp_tester
                 return Result::CouldNotRun;
             }
             const Result recovered = observe(session, evidence);
-            evidence.add("Restoration acknowledged qualified; fresh generation-local pair/request keys used. "
+            evidence.add("%s; fresh generation-local pair/request keys used. "
                          "Time properties checked against supported arbitrary or GNSS-derived PTP/TAI policy; traceability claims rejected; "
                          "real leap event NOT exercised (GNSS simulator required). "
-                         "DMA timestamp provenance/reset ordering requires independent capture and server instrumentation. ");
+                         "DMA timestamp provenance/reset ordering requires independent capture and server instrumentation. ",
+                         session.config.automated_assist ? "Fixture GPIO commanded to restore path; on-wire recovery observed but internal DUT qualification not verified"
+                                                         : "Restoration acknowledged qualified");
             if (recovered == Result::CouldNotRun)
                 return recovered;
             return withdrawn && recovered == Result::Pass ? Result::Pass : Result::Fail;
+        }
+
+        struct FixtureRestore
+        {
+            const Config &config;
+            const std::atomic<bool> &stop;
+            Test action;
+            bool pending = true;
+            bool restore(AssistPoll poll = nullptr, void *poll_context = nullptr)
+            {
+                if (!pending)
+                    return true;
+                pending = false;
+                return config.assist(action, true, stop, config.context, poll, poll_context);
+            }
+            ~FixtureRestore()
+            {
+                if (pending)
+                    restore();
+            }
+        };
+
+        size_t make_unsupported(uint8_t *frame, const uint8_t *mac, const uint8_t *identity,
+                                uint8_t domain, uint16_t sequence, uint8_t type)
+        {
+            make_delay_request(frame, mac, identity, domain, 0, sequence);
+            if (type == 2)
+                std::memcpy(frame, PeerMulticastMac, 6);
+            uint8_t *message = frame + 14;
+            const size_t size = type == 13 ? 54 : 44;
+            message[0] = type;
+            message[32] = 5;
+            write16(message + 2, static_cast<uint16_t>(size));
+            std::memset(message + 34, 0, size - 34);
+            if (type == 12 || type == 13)
+            {
+                std::memset(message + 34, 0xff, 10); // all ports targetPortIdentity
+                if (type == 13)
+                {
+                    message[44] = 1;
+                    message[45] = 1;
+                    // GET DEFAULT_DATA_SET, a well-formed Management TLV.
+                    write16(message + 48, 1);
+                    write16(message + 50, 2);
+                    write16(message + 52, 0x2000);
+                }
+            }
+            return std::max<size_t>(60, size + 14);
+        }
+
+        Result l2_isolation(Session &session, Evidence &evidence, bool domain_test)
+        {
+            struct PeerGuard
+            {
+                ~PeerGuard() { s_peer_snoop.store(false); }
+            } peer_guard;
+            s_peer_snoop.store(!domain_test);
+            TemporaryMacFilter peer_filter;
+            if (!domain_test && !peer_filter.add(PeerMulticastMac))
+            {
+                evidence.add("Cannot capture peer-delay multicast at tester MAC. ");
+                return Result::CouldNotRun;
+            }
+            if (!session.control())
+                return Result::CouldNotRun;
+            bool response = false;
+            uint32_t announces = 0, syncs = 0;
+            for (unsigned probe = 0; probe < 3 && session.healthy(); ++probe)
+            {
+                uint8_t identity[10], frame[128]{};
+                session.requester(identity);
+                const uint16_t sequence = ++s_sequence;
+                size_t length;
+                if (domain_test && probe == 0)
+                {
+                    make_foreign_announce(frame, s_local_mac, identity, static_cast<uint8_t>(session.config.domain + 1), sequence);
+                    Message superior{};
+                    if (!ranked_dataset(session.master, true, superior))
+                        return Result::CouldNotRun;
+                    set_foreign_dataset(frame, superior, 0);
+                    length = 78;
+                }
+                else if (domain_test)
+                {
+                    make_delay_request(frame, s_local_mac, identity, static_cast<uint8_t>(session.config.domain + 1), 0, sequence);
+                    if (probe == 1)
+                    {
+                        frame[14] = 0;
+                        frame[46] = 0;
+                        frame[20] = 2;
+                    }
+                    length = 60;
+                }
+                else
+                    length = make_unsupported(frame, s_local_mac, identity, session.config.domain, sequence,
+                                              probe == 0 ? 13 : probe == 1 ? 12
+                                                                           : 2);
+                if (domain_test && probe == 0)
+                    s_foreign_cleanup.attempted(session.config, esp_timer_get_time(),
+                                                candidate_lifetime_us(session.config.policy, 0),
+                                                session.config.processing_allowance_ms * 1000LL);
+                if (!session.send(frame, length))
+                    return Result::CouldNotRun;
+                if (!domain_test && probe == 2)
+                {
+                    std::memcpy(frame, MulticastMac, 6);
+                    if (!session.send(frame, length))
+                        return Result::CouldNotRun;
+                }
+                if (domain_test && probe == 0)
+                {
+                    // Two fresh sequences can qualify the ranked DUT; one Announce cannot test isolation.
+                    write16(frame + 44, ++s_sequence);
+                    s_foreign_cleanup.attempted(session.config, esp_timer_get_time(),
+                                                candidate_lifetime_us(session.config.policy, 0),
+                                                session.config.processing_allowance_ms * 1000LL);
+                    if (!session.send(frame, length))
+                        return Result::CouldNotRun;
+                }
+                const int64_t end = esp_timer_get_time() +
+                                    static_cast<int64_t>(std::max<uint32_t>(session.config.response_window_ms, 2200)) * 1000;
+                Packet packet{};
+                while (session.pull(packet, end))
+                {
+                    const uint8_t *m = packet.frame + 14;
+                    if (packet.length < 48)
+                        continue;
+                    const uint8_t type = m[0] & 15;
+                    const bool selected = std::memcmp(m + 20, session.master.source, 10) == 0;
+                    if (read16(m + 30) == sequence &&
+                        (domain_test ? type == 9 : (type == 3 || type == 10 || type == 12 || type == 13)))
+                        response = true;
+                    if (selected && m[4] == session.config.domain)
+                    {
+                        Message message{};
+                        if (session.decode(packet, message))
+                        {
+                            announces += type == 11;
+                            syncs += type == 0;
+                        }
+                    }
+                }
+                if (!session.healthy() || !session.control())
+                    return Result::CouldNotRun;
+            }
+            evidence.add("%s: matching forbidden responses=%u; continuing Announce=%lu Sync=%lu; fresh before/after E2E controls. ",
+                         domain_test ? "Wrong-domain Announce/Sync/Delay_Req isolation" : "Management/Signaling/Pdelay_Req E2E isolation",
+                         response, static_cast<unsigned long>(announces), static_cast<unsigned long>(syncs));
+            if (!session.healthy() || session.protocol_fault)
+                return Result::CouldNotRun;
+            if (!announces || !syncs)
+                return Result::CouldNotRun;
+            return response ? Result::Fail : Result::Pass;
+        }
+
+        Result message_intervals(Session &session, Evidence &evidence)
+        {
+            if (!session.control())
+                return Result::CouldNotRun;
+            Cadence announce{}, sync{};
+            const int64_t end = esp_timer_get_time() + static_cast<int64_t>(session.config.observation_ms) * 1000;
+            Packet packet{};
+            Message message{};
+            while (session.pull(packet, end))
+                if (session.decode(packet, message))
+                {
+                    if (message.type == 11)
+                        announce.accept(message, packet.received_us);
+                    if (message.type == 0)
+                        sync.accept(message, packet.received_us);
+                }
+            if (!session.healthy())
+                return Result::CouldNotRun;
+            bool delay_ok = true;
+            int64_t next = 0;
+            for (unsigned index = 0; index < 3 && session.healthy(); ++index)
+            {
+                while (esp_timer_get_time() < next && session.pull(packet, next))
+                {
+                }
+                uint8_t identity[10], frame[60];
+                session.requester(identity);
+                const uint16_t sequence = ++s_sequence;
+                make_delay_request(frame, s_local_mac, identity, session.config.domain, 0, sequence);
+                const int64_t sent = esp_timer_get_time();
+                if (!session.send(frame, sizeof(frame)))
+                    return Result::CouldNotRun;
+                const int64_t deadline = sent + static_cast<int64_t>(session.config.response_window_ms) * 1000;
+                bool got = false;
+                while (session.pull(packet, deadline))
+                    if (session.decode(packet, message) &&
+                        match_delay_response(message, session.master.source, session.master.minor_version, sequence, identity))
+                    {
+                        // DUT advertises 0x7f (unspecified), not a 2^127-second rate limit.
+                        int64_t minimum = 0;
+                        if (message.log_interval != 0x7f)
+                            delay_ok = false;
+                        if (message.log_interval != 0x7f && !interval_us(message.log_interval, minimum))
+                            delay_ok = false;
+                        next = sent + std::max<int64_t>(minimum, session.config.request_interval_ms * 1000LL);
+                        got = true;
+                        break;
+                    }
+                if (!got)
+                    return Result::CouldNotRun;
+            }
+            evidence.add("Cadence tolerances: mean +/-20%%; each interval +/-50%% +20 ms; >=4 samples, consecutive sequences. "
+                         "Announce=%lu max jitter=%lld us; Sync=%lu max jitter=%lld us. "
+                         "Delay_Resp logMinDelayReqInterval checked (DUT 0x7f=unspecified); three rate-respecting controls. ",
+                         static_cast<unsigned long>(announce.count), static_cast<long long>(announce.maximum_error),
+                         static_cast<unsigned long>(sync.count), static_cast<long long>(sync.maximum_error));
+            if (!session.healthy() || announce.count < 4 || sync.count < 4)
+                return Result::CouldNotRun;
+            return announce.pass() && sync.pass() && delay_ok && !session.protocol_fault ? Result::Pass : Result::Fail;
+        }
+
+        Result ntp_time_consistency(Session &session, Evidence &evidence, bool ntp6)
+        {
+            const Message &master = session.master;
+            if (session.config.ntp_sample == nullptr)
+            {
+                evidence.add("Time comparison requires the NTP midpoint/RTT callback. ");
+                return Result::CouldNotRun;
+            }
+            if ((master.flags & (UtcValidFlag | PtpTimescaleFlag)) != (UtcValidFlag | PtpTimescaleFlag) ||
+                master.utc_offset < 0 || master.utc_offset > 100)
+            {
+                evidence.add("PTP currentUtcOffset/PTP timescale is not valid; UTC comparison unavailable. ");
+                return Result::CouldNotRun;
+            }
+            session.progress(ntp6 ? "Comparing PTP L2 time with IPv6 NTP" : "Comparing PTP L2 time with IPv4 NTP");
+            long double maximum = 0;
+            bool pass = true;
+            Packet packet{};
+            Message message{};
+            for (unsigned index = 0; index < 3; ++index)
+            {
+                uint64_t ntp = 0;
+                int64_t midpoint = 0;
+                uint32_t uncertainty = 0;
+                const int64_t before = esp_timer_get_time();
+                if (!session.config.ntp_sample(ntp6, &ntp, &midpoint, &uncertainty, session.config.context))
+                {
+                    evidence.add("Selected NTP family did not provide a valid UTC sample. ");
+                    return Result::CouldNotRun;
+                }
+                const int64_t after = esp_timer_get_time();
+                if (midpoint < before || midpoint > after || after - before > 20000 ||
+                    uncertainty > 20000 || !session.healthy())
+                {
+                    evidence.add("NTP sample lacks a contemporaneous monotonic midpoint or RTT <=20 ms. ");
+                    return Result::CouldNotRun;
+                }
+                // Only a Sync received after the NTP request started can be compared with this sample.
+                std::array<Pair, 4> pairs{};
+                Pair pair{};
+                bool ready = false;
+                const int64_t deadline = midpoint + 2000000;
+                while (!ready && session.pull(packet, deadline))
+                    if (packet.received_us >= before && session.decode(packet, message) &&
+                        std::memcmp(message.source, master.source, 10) == 0)
+                        ready = match_pair(pairs, message, packet, pair);
+                if (session.protocol_fault)
+                {
+                    evidence.add("%s. ", session.reason);
+                    return Result::Fail;
+                }
+                if (!ready || session.interrupted || !session.healthy())
+                {
+                    evidence.add("No matched PTP Sync/Follow_Up within two seconds of the NTP monotonic midpoint%s%s. ",
+                                 session.interrupted ? ": " : "", session.interrupted ? session.reason : "");
+                    return Result::CouldNotRun;
+                }
+                long double error = 0;
+                pass = consistent_time(pair.follow.timestamp, master.utc_offset, pair.reception.received_us,
+                                       ntp, midpoint, uncertainty, error) &&
+                       pass;
+                maximum = std::max(maximum, std::fabs(error) + uncertainty);
+                evidence.add("Sample %u: PTP-NTP=%.3f ms; NTP RTT=%.3f ms. ", index + 1,
+                             static_cast<double>(error / 1000), uncertainty / 1000.0);
+            }
+            if (!session.control())
+            {
+                evidence.add("Post-comparison Delay control failed: %s. ", session.reason);
+                return Result::CouldNotRun;
+            }
+            evidence.add("PTP L2 TAI minus currentUtcOffset=%d versus NTP IPv%u UTC: "
+                         "3 monotonic-projected samples; maximum error including RTT uncertainty=%.3f ms; limit=100 ms. "
+                         "NTP era unfolded from PTP, never host wall clock. ",
+                         master.utc_offset, ntp6 ? 6U : 4U, static_cast<double>(maximum / 1000));
+            return pass ? Result::Pass : Result::Fail;
+        }
+
+        Result extended_gnss_loss(Session &session, Evidence &evidence)
+        {
+            if ((session.master.flags & (UtcValidFlag | PtpTimescaleFlag)) != (UtcValidFlag | PtpTimescaleFlag) ||
+                session.master.time_source != 0x20)
+            {
+                evidence.add("Healthy GNSS PTP/TAI and valid currentUtcOffset metadata required before GNSS loss. ");
+                return Result::CouldNotRun;
+            }
+            if (!session.control())
+                return Result::CouldNotRun;
+            FixtureRestore restore{session.config, session.stop, Test::ExtendedGnssLoss};
+            const auto poll = [](void *context) -> bool
+            {
+                Session &current = *static_cast<Session *>(context);
+                Packet packet{};
+                while (xQueueReceive(s_queue, &packet, 0) == pdTRUE)
+                {
+                }
+                return current.healthy();
+            };
+            const int64_t requested = esp_timer_get_time();
+            if (!session.config.assist(Test::ExtendedGnssLoss, false, session.stop, session.config.context, poll, &session))
+                return Result::CouldNotRun;
+            const int64_t start = esp_timer_get_time();
+            gnss_loss::PtpServiceWindow window{{requested, start, session.config.holdover_seconds},
+                                               static_cast<int64_t>(session.config.processing_allowance_ms) * 1000};
+            const int64_t end = window.timeline.latest_expiry() + window.allowance_us +
+                                static_cast<int64_t>(session.config.timeout_ms) * 1000;
+            Packet packet{};
+            while (session.pull(packet, end))
+            {
+                if (packet.length < 48)
+                    continue;
+                if (std::memcmp(packet.frame + 6, session.config.target_mac, 6) != 0)
+                    continue;
+                const uint8_t interval = packet.frame[47];
+                window.observe(packet.frame[14] & 15,
+                               static_cast<int8_t>(interval < 128 ? interval : static_cast<int>(interval) - 256),
+                               packet.received_us);
+            }
+            const bool restored = restore.restore(poll, &session);
+            evidence.add("PTP serves until 3.5 s PPS-loss timeout + holdover=%lu s; "
+                         "continuous Sync=%u; forbidden expiry packets=%lu. ",
+                         static_cast<unsigned long>(session.config.holdover_seconds), window.serving_until_expiry(),
+                         static_cast<unsigned long>(window.expiry_packets));
+            describe_service_window(evidence, window);
+            if (!restored || !session.healthy())
+                return Result::CouldNotRun;
+            session.master = {};
+            session.rebase();
+            if (!session.learn(session.config.recovery_ms) || !session.control() ||
+                (session.master.flags & (UtcValidFlag | PtpTimescaleFlag)) != (UtcValidFlag | PtpTimescaleFlag) ||
+                session.master.time_source != 0x20)
+                return Result::CouldNotRun;
+            if (!window.observable())
+            {
+                evidence.add("Manual confirmation left no measurable pre-expiry service window. ");
+                return Result::CouldNotRun;
+            }
+            return window.serving_until_expiry() ? Result::Pass : Result::Fail;
         }
 
         Result run_extended(Test test, const Config &config, const std::atomic<bool> &stop, char *output, size_t output_size)
@@ -4742,28 +5847,37 @@ namespace ptp_tester
                 config.request_interval_ms > 5000 || config.processing_allowance_ms > 5000 ||
                 config.recovery_ms < 1000 || config.recovery_ms > 600000)
                 return unavailable("bounded observation/sample/rate configuration invalid");
-            if (config.firmware_mode != FirmwareMode::Unknown && !mode_has_l2(config.firmware_mode))
+            if (config.timeserver_mode != FirmwareMode::Unknown && !mode_has_l2(config.timeserver_mode))
                 return unavailable("operator-declared firmware does not include PTP L2");
             const bool assisted = requires_operator(test);
+            if ((test == Test::ExtendedGnssLoss || test == Test::PpsRecovery) && config.holdover_seconds > 3600)
+                return unavailable("GNSS/PPS loss requires configured holdover 0..3600 seconds");
+            if ((test == Test::DomainIsolation || test == Test::UnsupportedMessages) &&
+                (!config.isolated_link || !config.negative_enabled))
+                return unavailable("protocol isolation requires negative opt-in and isolated authorized link");
             if (test == Test::NegativeDelay && (!config.isolated_link || !config.negative_enabled))
                 return unavailable("negative tests require compile-time opt-in and explicit isolated local-link authorization");
             if ((test == Test::OptionalSignedRejection || test == Test::InvalidAuthenticationRefresh ||
-                 test == Test::KeyRotation || test == Test::SelectionNtpPolicyLoad) && !config.negative_enabled)
+                 test == Test::KeyRotation || test == Test::SelectionNtpPolicyLoad) &&
+                !config.negative_enabled)
                 return unavailable("authentication rejection scenarios require negative-test opt-in");
             if (test == Test::KeyRotation && !config.rotation_enabled)
                 return unavailable("staged key rotation requires the separate isolated-fixture opt-in");
             if (requires_suppression_opt_in(test) &&
                 (!config.isolated_link || !config.suppression_enabled ||
-                    config.policy.foreign_timeout_ms < 1000 || config.policy.foreign_timeout_ms > 120000))
+                 config.policy.foreign_timeout_ms < 1000 || config.policy.foreign_timeout_ms > 120000))
                 return unavailable("foreign-candidate scenarios require opt-in, isolated link with no other master, and validated bounded DUT policy");
             if (assisted && (!config.isolated_link || !config.assisted_enabled || config.assist == nullptr ||
-                    config.withdrawal_ms == 0 || config.withdrawal_ms > 120000))
-                return unavailable("assisted phases require opt-in, isolated link, operator callback, and verified DUT qualification limits");
-            if (test == Test::PtpOnly && (config.firmware_mode != FirmwareMode::PtpOnly || !config.no_ip_confirmed))
+                             config.withdrawal_ms == 0 || config.withdrawal_ms > 120000))
+                return unavailable("assisted phases require opt-in, isolated link, fixture/operator callback, and verified DUT qualification limits");
+            if (test == Test::PtpOnly && (config.timeserver_mode != FirmwareMode::PtpOnly || !config.no_ip_confirmed))
                 return unavailable("operator must identify PTP-only DUT with qualified GNSS/PPS and no usable IPv4/IPv6 (not UDP silence discovery)");
             if (involves_ntp(test) && (!config.combined_enabled || !config.isolated_link ||
-                                       !mode_has_ntp(config.firmware_mode) || !mode_has_l2(config.firmware_mode)))
+                                       !mode_has_ntp(config.timeserver_mode) || !mode_has_l2(config.timeserver_mode)))
                 return unavailable("combined workload requires explicit opt-in, authorized link, and declared combined firmware");
+            if (compares_ntp_time(test) && (config.ntp_sample == nullptr || !mode_has_ntp(config.timeserver_mode) ||
+                                            !mode_has_l2(config.timeserver_mode)))
+                return unavailable("PTP/NTP time comparison requires declared NTP + PTP L2 firmware and an NTP sampling callback");
             if (!ready() || s_run_mutex == nullptr || xSemaphoreTake(s_run_mutex, 0) != pdTRUE)
                 return unavailable("PTP dispatcher unavailable or busy");
             RunGuard guard;
@@ -4801,24 +5915,31 @@ namespace ptp_tester
             }
             if (s_startup_restore.pending)
             {
-                if (test != Test::StartupListening || !s_startup_restore.matches(config))
+                if (!s_startup_restore.matches(config))
                     return unavailable("previous startup fixture is not restored; select the same target and rerun startup listening to verify worker recovery before dependent PTP tests");
-                s_active.store(false);
-                const bool confirmed = config.assist(Test::StartupRestore, true, stop, config.context, nullptr, nullptr);
-                s_active.store(true);
-                if (!confirmed || !session.healthy())
-                    return unavailable("previously stopped PTP worker restoration was not confirmed");
-                session.rebase();
-                if (!session.learn(config.recovery_ms) || !session.control())
-                    return unavailable("restored PTP worker lacks a fresh healthy positive control");
-                s_startup_restore.completed(true);
-                evidence.add("Previously interrupted startup fixture restored and independently checked. ");
-                session.rebase();
+                if (test == Test::StartupListening)
+                {
+                    s_active.store(false);
+                    const bool confirmed = config.assist(Test::StartupRestore, true, stop, config.context, nullptr, nullptr);
+                    s_active.store(true);
+                    if (!confirmed || !session.healthy())
+                        return unavailable("previously stopped PTP worker restoration was not confirmed");
+                    if (!verify_startup_restore(session, evidence))
+                        return unavailable("restored PTP worker lacks a fresh healthy positive control");
+                }
+                else if (!verify_startup_restore(session, evidence))
+                    return unavailable("previous startup fixture has not demonstrated fresh healthy PTP service; dependent tests remain blocked");
             }
             if (s_timing_restore.pending)
             {
                 if (test != Test::StandbyExpiryUnqualified || !s_timing_restore.matches(config))
-                    return unavailable("previous timing fixture is not restored; select the same target and rerun candidate expiry (test 58) to verify recovery before dependent PTP tests");
+                {
+                    evidence.add("CouldNotRun: previous timing fixture is not restored; select the same target and rerun candidate expiry");
+                    if (config.timing_recovery_test_number != 0)
+                        evidence.add(" (test %u)", config.timing_recovery_test_number);
+                    evidence.add(" to verify recovery before dependent PTP tests");
+                    return Result::CouldNotRun;
+                }
                 s_active.store(false);
                 const bool confirmed = config.assist(Test::TimingRestore, true, stop, config.context, nullptr, nullptr);
                 s_active.store(true);
@@ -4838,9 +5959,10 @@ namespace ptp_tester
                  !cleanup_foreign(session, evidence)))
                 return unavailable("previous foreign-candidate cleanup incomplete; rerun the foreign-master policy and recovery test to establish healthy service before dependent PTP tests");
             evidence.add("MAC=%02x:%02x:%02x:%02x:%02x:%02x domain=%u mode=%u; L2 untagged multicast two-step E2E; "
-                         "sequence-seed=%s; ", config.target_mac[0], config.target_mac[1], config.target_mac[2],
+                         "sequence-seed=%s; ",
+                         config.target_mac[0], config.target_mac[1], config.target_mac[2],
                          config.target_mac[3], config.target_mac[4], config.target_mac[5], config.domain,
-                         static_cast<unsigned>(config.firmware_mode), config.sequence_seed_enabled ? "controlled Delay_Req wrap" : "natural (Sync wrap not forced)");
+                         static_cast<unsigned>(config.timeserver_mode), config.sequence_seed_enabled ? "controlled Delay_Req wrap" : "natural (Sync wrap not forced)");
             evidence.add("selection=%s; authentication=%s; policy v%u; identity=%s; provenance=%s. ",
                          selection_text(config.policy.selection), authentication_text(config.policy.authentication),
                          config.policy.version,
@@ -4850,15 +5972,30 @@ namespace ptp_tester
             {
                 evidence.add("%s; RX-drops=%u. ", session.reason, s_drops.load() - session.drops);
                 return session.interrupted || signed_policy(config) || assisted || test == Test::NegativeDelay ||
-                       requires_suppression_opt_in(test)
-                    ? Result::CouldNotRun : Result::Fail;
+                               requires_suppression_opt_in(test)
+                           ? Result::CouldNotRun
+                           : Result::Fail;
             }
             evidence.add("Observed outgoing=%s (not inferred from configured enabled/required policy). ",
                          session.master.authenticated ? "verified signed v2.1" : "unsigned v2.0");
             if (const char *issue = service_prerequisite(test, session.master))
                 return unavailable(issue);
             Result result;
-            if (test == Test::OptionalUnsignedService)
+            if (test == Test::DomainIsolation)
+            {
+                const Result observed = l2_isolation(session, evidence, true);
+                result = classify_foreign(observed, cleanup_foreign(session, evidence),
+                                          session.interrupted, session.stop.load());
+            }
+            else if (test == Test::UnsupportedMessages)
+                result = l2_isolation(session, evidence, false);
+            else if (test == Test::MessageIntervals)
+                result = message_intervals(session, evidence);
+            else if (compares_ntp_time(test))
+                result = ntp_time_consistency(session, evidence, test == Test::Ipv6NtpTimeConsistency);
+            else if (test == Test::ExtendedGnssLoss)
+                result = extended_gnss_loss(session, evidence);
+            else if (test == Test::OptionalUnsignedService)
                 result = optional_unsigned_service(session, evidence);
             else if (test == Test::OptionalSignedRejection)
                 result = optional_signed_rejection(session, evidence);
@@ -4921,6 +6058,10 @@ namespace ptp_tester
 
         struct UdpChannel
         {
+            std::array<Pair, 4> time_pairs{};
+            Pair time_pair{};
+            bool time_pair_ready = false;
+            bool time_properties_changed = false;
             int family = 0;
             int event_socket = -1;
             int general_socket = -1;
@@ -5075,7 +6216,7 @@ namespace ptp_tester
                     channel.family = family;
                     const char *target = family == AF_INET ? config.ipv4_target : config.ipv6_target;
                     void *address = family == AF_INET ? static_cast<void *>(&channel.target4)
-                                                       : static_cast<void *>(&channel.target6);
+                                                      : static_cast<void *>(&channel.target6);
                     if (target == nullptr || inet_pton(family, target, address) != 1)
                         return fail("selected PTP L3 UDP master address is missing or invalid");
                     std::memcpy(channel.observation.requester, local_mac, 3);
@@ -5205,6 +6346,16 @@ namespace ptp_tester
                 }
                 Packet packet{};
                 packet.received_us = now;
+                if (message.type == 11 && channel.observation.master_locked &&
+                    (message.flags != channel.observation.master.flags ||
+                     message.utc_offset != channel.observation.master.utc_offset ||
+                     message.time_source != channel.observation.master.time_source))
+                    channel.time_properties_changed = true;
+                if ((message.type == 0 || message.type == 8) &&
+                    channel.observation.master_locked &&
+                    std::memcmp(message.source, channel.observation.master.source, 10) == 0 &&
+                    match_pair(channel.time_pairs, message, packet, channel.time_pair))
+                    channel.time_pair_ready = true;
                 channel.observation.accept(message, packet);
                 return true;
             }
@@ -5279,6 +6430,10 @@ namespace ptp_tester
                 return fail("PTP multicast receive queue could not be drained");
             }
         };
+
+        // Firmware: raw EMAC exchange with hardware timestamps (defined outside the socket implementation).
+        Result udp_hardware(UdpSession &session);
+        Result udp_extended(UdpSession &session, UdpTest test);
 
         void reset_udp_observation(UdpChannel &channel, bool keep_master)
         {
@@ -5386,7 +6541,8 @@ namespace ptp_tester
                     "Delay_Req=%lu; matched Delay_Resp=%lu; response timeouts=%lu; malformed=%lu; unsupported=%lu; "
                     "duplicates=%lu; unmatched=%lu; sequence gaps=%lu; source changed=%u.\n",
                     channel.family == AF_INET ? 4U : 6U,
-                    family_result == Result::Pass ? "Pass" : family_result == Result::Fail ? "Fail" : "Could not run",
+                    family_result == Result::Pass ? "Pass" : family_result == Result::Fail ? "Fail"
+                                                                                           : "Could not run",
                     static_cast<unsigned long>(channel.selected_packets), static_cast<unsigned long>(observation.announces),
                     static_cast<unsigned long>(observation.pairs.pairs), static_cast<unsigned long>(observation.requests),
                     static_cast<unsigned long>(observation.responses), static_cast<unsigned long>(observation.response_timeouts),
@@ -5433,6 +6589,76 @@ namespace ptp_tester
             return received && session.healthy();
         }
 
+        Result udp_time_consistency(UdpSession &session, bool cross)
+        {
+            if (!session.config.ntp_sample || session.count != 1)
+            {
+                session.evidence.add("Time comparison requires one PTP family and the NTP midpoint/RTT callback.\n");
+                return Result::CouldNotRun;
+            }
+            UdpChannel &channel = session.channels[0];
+            const Message &master = channel.observation.master;
+            if ((master.flags & (UtcValidFlag | PtpTimescaleFlag)) != (UtcValidFlag | PtpTimescaleFlag) ||
+                master.utc_offset < 0 || master.utc_offset > 100)
+            {
+                session.evidence.add("PTP currentUtcOffset/PTP timescale is not valid; UTC comparison unavailable.\n");
+                return Result::CouldNotRun;
+            }
+            const bool ntp6 = (channel.family == AF_INET6) != cross;
+            long double maximum = 0;
+            bool pass = true;
+            for (unsigned index = 0; index < 3; ++index)
+            {
+                if (!session.drain())
+                    return Result::CouldNotRun;
+                channel.time_pairs = {};
+                channel.time_pair_ready = false;
+                uint64_t ntp = 0;
+                int64_t midpoint = 0;
+                uint32_t uncertainty = 0;
+                const int64_t before = esp_timer_get_time();
+                if (!session.config.ntp_sample(ntp6, &ntp, &midpoint, &uncertainty, session.config.context))
+                {
+                    session.evidence.add("Selected NTP family did not provide a valid UTC sample.\n");
+                    return Result::CouldNotRun;
+                }
+                const int64_t after = esp_timer_get_time();
+                if (midpoint < before || midpoint > after || after - before > 20000 ||
+                    uncertainty > 20000 || !session.healthy())
+                {
+                    session.evidence.add("NTP sample lacks a contemporaneous monotonic midpoint or RTT <=20 ms.\n");
+                    return Result::CouldNotRun;
+                }
+                const int64_t deadline = midpoint + 2000000;
+                while (session.healthy() && !channel.time_pair_ready && esp_timer_get_time() < deadline)
+                    if (!session.poll(deadline))
+                        break;
+                if (!channel.time_pair_ready || !session.healthy() || channel.time_properties_changed ||
+                    channel.observation.source_changed ||
+                    channel.observation.protocol_fault)
+                    return Result::CouldNotRun;
+                long double error = 0;
+                const Pair &pair = channel.time_pair;
+                if (std::llabs(pair.reception.received_us - midpoint) > 2000000)
+                {
+                    session.evidence.add("No PTP Sync sample within two seconds of the NTP monotonic midpoint.\n");
+                    return Result::CouldNotRun;
+                }
+                pass = consistent_time(pair.follow.timestamp, master.utc_offset, pair.reception.received_us,
+                                       ntp, midpoint, uncertainty, error) &&
+                       pass;
+                maximum = std::max(maximum, std::fabs(error) + uncertainty);
+            }
+            if (!udp_control(session, channel))
+                return Result::CouldNotRun;
+            session.evidence.add("PTP IPv%u TAI minus currentUtcOffset=%d versus NTP IPv%u UTC: "
+                                 "3 monotonic-projected samples; maximum error including RTT uncertainty=%.3f ms; limit=100 ms. "
+                                 "NTP era unfolded from PTP, never host wall clock.\n",
+                                 channel.family == AF_INET6 ? 6U : 4U, master.utc_offset, ntp6 ? 6U : 4U,
+                                 static_cast<double>(maximum / 1000));
+            return pass ? Result::Pass : Result::Fail;
+        }
+
         Result udp_negative(UdpSession &session)
         {
             if (session.count != 1)
@@ -5477,11 +6703,16 @@ namespace ptp_tester
         {
             switch (test)
             {
-            case UdpTest::GnssRecovery: return Test::GnssRecovery;
-            case UdpTest::PpsRecovery: return Test::PpsRecovery;
-            case UdpTest::LinkRecovery: return Test::LinkRecovery;
-            case UdpTest::RestartRecovery: return Test::RestartRecovery;
-            default: return Test::Count;
+            case UdpTest::GnssRecovery:
+                return Test::GnssRecovery;
+            case UdpTest::PpsRecovery:
+                return Test::PpsRecovery;
+            case UdpTest::LinkRecovery:
+                return Test::LinkRecovery;
+            case UdpTest::RestartRecovery:
+                return Test::RestartRecovery;
+            default:
+                return Test::Count;
             }
         }
 
@@ -5489,7 +6720,7 @@ namespace ptp_tester
         {
             if (!session.config.assist || udp_assist_test(test) == Test::Count)
             {
-                session.evidence.add("Operator assistance is unavailable.\n");
+                session.evidence.add("Assisted fixture/operator callback is unavailable.\n");
                 return Result::CouldNotRun;
             }
             session.progress("PTP L3 UDP: healthy pre-fault sustained baseline");
@@ -5499,9 +6730,13 @@ namespace ptp_tester
                 return Result::CouldNotRun;
             }
             const Test action = udp_assist_test(test);
+            if (session.config.automated_assist && test == UdpTest::RestartRecovery)
+                session.evidence.add("Restart is by carrier-fed DUT power interruption, not an OTA update.\n");
             if (!session.config.assist(action, false, session.stop, session.config.context, nullptr, nullptr))
             {
-                session.evidence.add("Fault action was not acknowledged; restore the DUT manually if changed.\n");
+                session.evidence.add(session.config.automated_assist
+                                         ? "Fixture fault-injection phase not completed; verify the DUT and fixture before retrying.\n"
+                                         : "Fault action was not acknowledged; restore the DUT manually if changed.\n");
                 return Result::CouldNotRun;
             }
             bool withdrawal_observed = false;
@@ -5510,7 +6745,10 @@ namespace ptp_tester
                 for (size_t index = 0; index < session.count; ++index)
                     session.channels[index].service_after_withdrawal = 0;
                 const int64_t acknowledged = esp_timer_get_time();
-                session.withdrawal_deadline_us = acknowledged + static_cast<int64_t>(session.config.withdrawal_ms) * 1000;
+                const int64_t withdrawal_us = test == UdpTest::PpsRecovery
+                    ? gnss_loss::pps_withdrawal_bound_us(session.config.withdrawal_ms, session.config.holdover_seconds)
+                    : static_cast<int64_t>(session.config.withdrawal_ms) * 1000;
+                session.withdrawal_deadline_us = acknowledged + withdrawal_us;
                 const int64_t silence_end = session.withdrawal_deadline_us +
                                             static_cast<int64_t>(session.config.timeout_ms) * 1000;
                 session.progress("PTP L3 UDP: verifying service withdrawal after the configured bound");
@@ -5526,14 +6764,21 @@ namespace ptp_tester
                                          session.channels[index].family == AF_INET ? 4U : 6U,
                                          static_cast<unsigned long>(session.channels[index].service_after_withdrawal));
                 }
-                session.evidence.add("Withdrawal bound=%lu ms; silence window=%lu ms.\n",
+                session.evidence.add("Effective withdrawal bound=%lld ms; configured recovery bound=%lu ms; silence window=%lu ms.\n",
+                                     static_cast<long long>(withdrawal_us / 1000),
                                      static_cast<unsigned long>(session.config.withdrawal_ms),
                                      static_cast<unsigned long>(session.config.timeout_ms));
+                if (test == UdpTest::PpsRecovery)
+                    session.evidence.add("PPS-only loss permits the configured PTP L3 UDP holdover=%lu s after the 3.5 s PPS-loss timeout; "
+                                         "continuing service before expiry is not a withdrawal failure.\n",
+                                         static_cast<unsigned long>(session.config.holdover_seconds));
             }
             session.withdrawal_deadline_us = 0;
             if (!session.config.assist(action, true, session.stop, session.config.context, nullptr, nullptr))
             {
-                session.evidence.add("Restoration and fresh timing qualification not acknowledged; restore the DUT manually.\n");
+                session.evidence.add(session.config.automated_assist
+                                         ? "Fixture restoration not completed; fresh DUT timing qualification is not verified.\n"
+                                         : "Restoration and fresh timing qualification not acknowledged; restore the DUT manually.\n");
                 return Result::CouldNotRun;
             }
             if (!session.healthy() || !session.drain())
@@ -5550,7 +6795,9 @@ namespace ptp_tester
                 return Result::CouldNotRun;
             }
             const Result recovered = collect_udp(session, UdpTest::Sustained, session.config.observation_ms, false);
-            session.evidence.add("Operator confirmed restored timing; UDP socket delivery does not prove internal DUT state or clock accuracy.\n");
+            session.evidence.add(session.config.automated_assist
+                                     ? "Fixture GPIO commanded to restore path; UDP socket delivery does not prove internal DUT timing qualification or clock accuracy.\n"
+                                     : "Operator confirmed restored timing; UDP socket delivery does not prove internal DUT state or clock accuracy.\n");
             if (recovered == Result::CouldNotRun)
                 return recovered;
             return withdrawal_observed && recovered == Result::Pass ? Result::Pass : Result::Fail;
@@ -5566,7 +6813,7 @@ namespace ptp_tester
             }
             output[0] = '\0';
             Evidence evidence{output, output_size};
-            if (test > UdpTest::RestartRecovery || config.netif == nullptr || config.link_up == nullptr ||
+            if (test > UdpTest::ExtendedGnssLoss || config.netif == nullptr || config.link_up == nullptr ||
                 config.link_generation == nullptr || (!config.ipv4 && !config.ipv6) ||
                 (config.ipv4 && (config.ipv4_target == nullptr || config.ipv4_target[0] == '\0')) ||
                 (config.ipv6 && (config.ipv6_target == nullptr || config.ipv6_target[0] == '\0')) ||
@@ -5578,7 +6825,9 @@ namespace ptp_tester
                 config.withdrawal_ms > 60000 || config.recovery_ms < 1000 || config.recovery_ms > 600000 ||
                 static_cast<uint64_t>(config.samples) * config.request_interval_ms + config.response_window_ms >
                     config.observation_ms ||
-                (test == UdpTest::Simultaneous && (!config.ipv4 || !config.ipv6)))
+                (test == UdpTest::Simultaneous && (!config.ipv4 || !config.ipv6)) ||
+                (test == UdpTest::HardwareTimestamps &&
+                 (config.hardware_max_delay_ns == 0 || config.hardware_max_spread_ns == 0)))
             {
                 evidence.add("Invalid PTP L3 UDP configuration or missing transport/link prerequisites.\n");
                 return Result::CouldNotRun;
@@ -5586,6 +6835,12 @@ namespace ptp_tester
             if (test == UdpTest::CombinedLoad && !config.observation)
             {
                 evidence.add("Combined-load observation callback is unavailable.\n");
+                return Result::CouldNotRun;
+            }
+            if ((test == UdpTest::ExtendedGnssLoss || test == UdpTest::PpsRecovery) &&
+                config.holdover_seconds > 3600)
+            {
+                evidence.add("GNSS/PPS loss requires holdover_seconds=0..3600.\n");
                 return Result::CouldNotRun;
             }
             auto session = std::unique_ptr<UdpSession>(new (std::nothrow) UdpSession{config, stop, evidence});
@@ -5597,9 +6852,12 @@ namespace ptp_tester
             evidence.add("PTP L3 UDP unsigned E2E; domain=%u; IPv4=%s; IPv6=%s; "
                          "multicast=224.0.1.129 / ff02::181; event/general ports=319/320; hop limit=1. "
                          "Sockets are bound to the multicast groups and the Ethernet interface. "
-                         "Hardware timestamps, packet-drop counters and clock accuracy are not available through these sockets.\n",
+                         "Hardware timestamps, packet-drop counters and clock accuracy are not available through these sockets%s.\n",
                          config.domain, config.ipv4 ? config.ipv4_target : "disabled",
-                         config.ipv6 ? config.ipv6_target : "disabled");
+                         config.ipv6 ? config.ipv6_target : "disabled",
+                         test == UdpTest::HardwareTimestamps
+                             ? "; after the socket baseline, this test captures the UDP PTP frames at the tester EMAC instead"
+                             : "");
             if (!session->open())
             {
                 evidence.add("PTP L3 UDP setup interrupted: %s; errno=%d.\n", session->reason, session->socket_error);
@@ -5613,6 +6871,22 @@ namespace ptp_tester
             {
                 if (test == UdpTest::NegativeDelay)
                     result = udp_negative(*session);
+                else if (test == UdpTest::TimeConsistency || test == UdpTest::CrossTimeConsistency)
+                    result = udp_time_consistency(*session, test == UdpTest::CrossTimeConsistency);
+                else if (test == UdpTest::Membership || test == UdpTest::HeaderConformance ||
+                         test == UdpTest::UnsupportedMessages || test == UdpTest::ExtendedGnssLoss)
+                {
+                    result = udp_extended(*session, test);
+                    if (result == Result::CouldNotRun)
+                        evidence.add("Raw scenario inconclusive: complete identity-matched capture and fresh E2E controls required; "
+                                     "missing membership/fault evidence, callback/restoration failure, cancellation, capture drops "
+                                     "or unexpected link generation never count as a pass.\n");
+                }
+                else if (test == UdpTest::HardwareTimestamps)
+                {
+                    session->progress("PTP L3 UDP: hardware-timestamped E2E exchanges");
+                    result = udp_hardware(*session);
+                }
                 else if (udp_requires_operator(test))
                     result = udp_assisted(*session, test);
                 else
@@ -5621,9 +6895,10 @@ namespace ptp_tester
                     result = collect_udp(*session, test, config.observation_ms, test == UdpTest::CombinedLoad);
                 }
             }
-            else if (!quick && result != Result::Pass && (test == UdpTest::NegativeDelay || udp_requires_operator(test)))
+            else if (!quick && result != Result::Pass &&
+                     (test == UdpTest::NegativeDelay || test == UdpTest::HardwareTimestamps || udp_requires_operator(test)))
             {
-                evidence.add("A healthy baseline is required before negative or assisted testing.\n");
+                evidence.add("A healthy baseline is required before negative, hardware-timestamp or assisted testing.\n");
                 result = Result::CouldNotRun;
             }
             if (session->interrupted)
@@ -5639,6 +6914,703 @@ namespace ptp_tester
                 result = Result::CouldNotRun;
             }
             return result;
+        }
+#endif
+
+#ifndef PTP_TESTER_HOST_TEST
+        struct RawUdpMonitor
+        {
+            UdpSession &session;
+            UdpChannel &channel;
+            uint32_t generation = s_generation.load();
+            uint32_t drops = s_drops.load();
+            uint8_t mac[6] = {};
+            bool have_mac = false;
+            bool transition = false;
+            bool fault = false;
+            uint32_t reports = 0;
+            bool observing_withdrawal = false;
+            int64_t withdrawal_deadline_us = 0;
+            uint32_t service_packets = 0;
+            uint32_t service_after_withdrawal = 0;
+            uint32_t headers = 0;
+            uint32_t bad_headers = 0;
+            uint16_t probe_sequence = 0;
+            bool forbidden_response = false;
+            bool observing_loss = false;
+            gnss_loss::PtpServiceWindow loss_window{};
+
+            bool healthy()
+            {
+                return !session.stop.load() && s_drops.load() == drops && !fault &&
+                       (transition || (session.healthy() && s_generation.load() == generation));
+            }
+
+            bool poll()
+            {
+                Packet packet{};
+                while (xQueueReceive(s_queue, &packet, 0) == pdTRUE)
+                {
+                    if (!transition && packet.generation != generation)
+                    {
+                        fault = true;
+                        continue;
+                    }
+                    if (!packet.length)
+                    {
+                        if (have_mac && !packet.oversized && packet.wire_length >= 14 &&
+                            std::memcmp(packet.wire + 6, mac, 6) == 0 &&
+                            membership_report(packet.wire, packet.wire_length, channel.family == AF_INET6))
+                            ++reports;
+                        continue;
+                    }
+                    if (packet.length < 48)
+                    {
+                        fault = true;
+                        continue;
+                    }
+                    const uint8_t *m = packet.frame + 14;
+                    const uint8_t type = m[0] & 15;
+                    if (probe_sequence && read16(m + 30) == probe_sequence &&
+                        have_mac && std::memcmp(packet.frame + 6, mac, 6) == 0 &&
+                        (type == 3 || type == 10 || type == 12 || type == 13))
+                        forbidden_response = true;
+                    if (have_mac && observing_loss &&
+                        std::memcmp(packet.frame + 6, mac, 6) == 0 &&
+                        (type == 0 || type == 8 || type == 9 || type == 11))
+                        loss_window.observe(type,
+                                            static_cast<int8_t>(m[33] < 128 ? m[33] : static_cast<int>(m[33]) - 256),
+                                            packet.received_us);
+                    if (m[4] != session.config.domain)
+                        continue;
+                    if (!have_mac)
+                    {
+                        if (std::memcmp(m + 20, channel.observation.master.source, 10) != 0)
+                            continue;
+                        std::memcpy(mac, packet.frame + 6, 6);
+                        have_mac = valid_target(mac);
+                    }
+                    if (std::memcmp(mac, packet.frame + 6, 6) != 0)
+                    {
+                        fault = true;
+                        continue;
+                    }
+                    if (type == 0 || type == 8 || type == 9 || type == 11)
+                    {
+                        ++service_packets;
+                        if (observing_withdrawal && packet.received_us >= withdrawal_deadline_us)
+                            ++service_after_withdrawal;
+                        headers |= 1U << type;
+                        bad_headers += !udp_header_valid(packet.wire, packet.wire_length,
+                                                         channel.family == AF_INET6, type);
+                    }
+                }
+                return healthy();
+            }
+
+            bool wait(int64_t deadline)
+            {
+                while (healthy() && esp_timer_get_time() < deadline)
+                {
+                    if (!poll())
+                        return false;
+                    vTaskDelay(std::max<TickType_t>(1, pdMS_TO_TICKS(5)));
+                }
+                return poll();
+            }
+
+            static bool assist_poll(void *context) { return static_cast<RawUdpMonitor *>(context)->poll(); }
+        };
+
+        struct UdpFixtureRestore
+        {
+            UdpSession &session;
+            Test action;
+            bool pending = true;
+            bool restore(AssistPoll poll = nullptr, void *context = nullptr)
+            {
+                if (!pending)
+                    return true;
+                pending = false;
+                return session.config.assist(action, true, session.stop, session.config.context, poll, context);
+            }
+            ~UdpFixtureRestore()
+            {
+                if (pending)
+                    restore();
+            }
+        };
+
+        Result udp_extended(UdpSession &session, UdpTest test)
+        {
+            if (session.count != 1 || !ready() || s_run_mutex == nullptr ||
+                xSemaphoreTake(s_run_mutex, 0) != pdTRUE)
+            {
+                session.evidence.add("Raw EMAC capture requires one selected family and an idle initialized dispatcher.\n");
+                return Result::CouldNotRun;
+            }
+            RunGuard engine;
+            struct SnoopGuard
+            {
+                ~SnoopGuard()
+                {
+                    s_membership_snoop.store(false);
+                    s_udp_snoop_families.store(0);
+                }
+            } snoop;
+            UdpChannel &channel = session.channels[0];
+            TemporaryMacFilter extra_filter;
+            if (test == UdpTest::Membership || test == UdpTest::UnsupportedMessages)
+            {
+                uint8_t address[6] = {1, 0, 0x5e, 0, 0, 0};
+                if (channel.family == AF_INET6)
+                {
+                    address[0] = 0x33;
+                    address[1] = 0x33;
+                    address[2] = 0;
+                }
+                address[5] = test == UdpTest::Membership ? 0x16 : 0x6b;
+                if (!extra_filter.add(address))
+                {
+                    session.evidence.add("Cannot install membership/peer multicast capture MAC filter.\n");
+                    return Result::CouldNotRun;
+                }
+            }
+            Packet packet{};
+            while (xQueueReceive(s_queue, &packet, 0) == pdTRUE)
+            {
+            }
+            RawUdpMonitor monitor{session, channel};
+            if (channel.family == AF_INET)
+                std::memcpy(s_udp_snoop_ipv4, &channel.target4, 4);
+            else
+                std::memcpy(s_udp_snoop_ipv6, &channel.target6, 16);
+            s_udp_snoop_families.store(channel.family == AF_INET ? 1 : 2);
+            const int64_t identify_end = esp_timer_get_time() + static_cast<int64_t>(session.config.timeout_ms) * 1000;
+            while (!monitor.have_mac && monitor.healthy() && esp_timer_get_time() < identify_end)
+            {
+                monitor.poll();
+                vTaskDelay(std::max<TickType_t>(1, pdMS_TO_TICKS(5)));
+            }
+            if (!monitor.have_mac || !monitor.healthy())
+            {
+                session.evidence.add("No identity-matched raw DUT PTP capture, capture overflow, cancellation, or link change.\n");
+                return Result::CouldNotRun;
+            }
+            if (!udp_control(session, channel) || !monitor.poll())
+                return Result::CouldNotRun;
+            if (test == UdpTest::HeaderConformance)
+            {
+                if (!monitor.wait(esp_timer_get_time() + static_cast<int64_t>(session.config.observation_ms) * 1000) ||
+                    !session.drain() || !udp_control(session, channel) || !monitor.poll())
+                    return Result::CouldNotRun;
+                session.evidence.add("Raw IPv%u DUT headers: type mask=0x%lx; invalid=%lu. "
+                                     "Require Sync/Follow_Up/Announce/Delay_Resp, multicast destination IP/MAC, "
+                                     "319 event / 320 general source and destination ports, TTL/hop=1, DSCP/ECN=0, "
+                                     "IP length/checksum and nonzero valid UDP checksum; before/after E2E controls.\n",
+                                     channel.family == AF_INET6 ? 6U : 4U, static_cast<unsigned long>(monitor.headers),
+                                     static_cast<unsigned long>(monitor.bad_headers));
+                constexpr uint32_t required = (1U << 0) | (1U << 8) | (1U << 9) | (1U << 11);
+                if ((monitor.headers & required) != required)
+                    return Result::CouldNotRun;
+                return monitor.bad_headers ? Result::Fail : Result::Pass;
+            }
+            if (test == UdpTest::UnsupportedMessages)
+            {
+                for (uint8_t type : {uint8_t(13), uint8_t(12), uint8_t(2)})
+                {
+                    if (!udp_control(session, channel) || !monitor.poll())
+                        return Result::CouldNotRun;
+                    uint8_t frame[128]{};
+                    monitor.probe_sequence = ++channel.next_sequence;
+                    make_unsupported(frame, session.local_mac, channel.observation.requester, session.config.domain,
+                                     monitor.probe_sequence, type);
+                    const size_t length = read16(frame + 16);
+                    sockaddr_storage destination = channel.destination;
+                    const uint16_t port = type == 2 ? 319 : 320;
+                    if (channel.family == AF_INET)
+                        reinterpret_cast<sockaddr_in *>(&destination)->sin_port = htons(port);
+                    else
+                        reinterpret_cast<sockaddr_in6 *>(&destination)->sin6_port = htons(port);
+                    const int fd = type == 2 ? channel.event_socket : channel.general_socket;
+                    if (sendto(fd, frame + 14, length, 0, reinterpret_cast<sockaddr *>(&destination),
+                               channel.destination_length) != static_cast<ssize_t>(length) ||
+                        !monitor.wait(esp_timer_get_time() + static_cast<int64_t>(session.config.response_window_ms) * 1000) ||
+                        !udp_control(session, channel) || !monitor.poll())
+                        return Result::CouldNotRun;
+                    if (type == 2)
+                    {
+                        if (channel.family == AF_INET)
+                            inet_pton(AF_INET, "224.0.0.107", &reinterpret_cast<sockaddr_in *>(&destination)->sin_addr);
+                        else
+                            inet_pton(AF_INET6, "ff02::6b", &reinterpret_cast<sockaddr_in6 *>(&destination)->sin6_addr);
+                        if (sendto(fd, frame + 14, length, 0, reinterpret_cast<sockaddr *>(&destination),
+                                   channel.destination_length) != static_cast<ssize_t>(length) ||
+                            !monitor.wait(esp_timer_get_time() + static_cast<int64_t>(session.config.response_window_ms) * 1000) ||
+                            !udp_control(session, channel) || !monitor.poll())
+                            return Result::CouldNotRun;
+                    }
+                }
+                session.evidence.add("Raw DUT Management/Signaling/Pdelay response=%u; each probe bracketed by fresh healthy E2E controls; "
+                                     "restricted E2E DUT is designed to ignore all three message types; "
+                                     "Pdelay_Req exercised on both profile and peer-delay multicast groups.\n",
+                                     monitor.forbidden_response);
+                return monitor.forbidden_response ? Result::Fail : Result::Pass;
+            }
+            if (!session.config.assist)
+            {
+                session.evidence.add("Fixture/operator assist callback is required.\n");
+                return Result::CouldNotRun;
+            }
+            if (test == UdpTest::ExtendedGnssLoss)
+            {
+                if (!supported_properties(channel.observation.master) ||
+                    (channel.observation.master.flags & (UtcValidFlag | PtpTimescaleFlag)) != (UtcValidFlag | PtpTimescaleFlag) ||
+                    channel.observation.master.time_source != 0x20)
+                {
+                    session.evidence.add("Healthy GNSS PTP/TAI, currentUtcOffset and conservative quality metadata required before GNSS loss.\n");
+                    return Result::CouldNotRun;
+                }
+                UdpFixtureRestore restore{session, Test::ExtendedGnssLoss};
+                const int64_t requested = esp_timer_get_time();
+                if (!session.config.assist(Test::ExtendedGnssLoss, false, session.stop, session.config.context,
+                                           RawUdpMonitor::assist_poll, &monitor))
+                    return Result::CouldNotRun;
+                const int64_t start = esp_timer_get_time();
+                monitor.loss_window = {{requested, start, session.config.holdover_seconds}, 0};
+                monitor.observing_loss = true;
+                const bool observed = monitor.wait(monitor.loss_window.timeline.latest_expiry() +
+                                                   static_cast<int64_t>(session.config.timeout_ms) * 1000);
+                monitor.observing_loss = false;
+                const bool restored = restore.restore(RawUdpMonitor::assist_poll, &monitor);
+                session.evidence.add("Raw DUT GNSS loss: PTP serves until 3.5 s PPS-loss timeout + holdover=%lu s; "
+                                     "continuous Sync=%u; forbidden expiry packets=%lu. ",
+                                     static_cast<unsigned long>(session.config.holdover_seconds),
+                                     monitor.loss_window.serving_until_expiry(),
+                                     static_cast<unsigned long>(monitor.loss_window.expiry_packets));
+                describe_service_window(session.evidence, monitor.loss_window);
+                if (!observed || !restored || !monitor.poll() || !session.drain())
+                    return Result::CouldNotRun;
+                s_udp_snoop_families.store(0);
+                reset_udp_observation(channel, false);
+                if (collect_udp(session, UdpTest::DelayExchange, session.config.recovery_ms, false) != Result::Pass ||
+                    !monitor.healthy() || !supported_properties(channel.observation.master) ||
+                    (channel.observation.master.flags & (UtcValidFlag | PtpTimescaleFlag)) != (UtcValidFlag | PtpTimescaleFlag) ||
+                    channel.observation.master.time_source != 0x20)
+                    return Result::CouldNotRun;
+                session.evidence.add("Fresh healthy Announce/time metadata and E2E control recovered.\n");
+                if (!monitor.loss_window.observable())
+                {
+                    session.evidence.add("Manual confirmation left no measurable pre-expiry service window.\n");
+                    return Result::CouldNotRun;
+                }
+                return monitor.loss_window.serving_until_expiry() ? Result::Pass : Result::Fail;
+            }
+            // Arm before the link is disconnected, and keep capture running inside BOTH assist callbacks.
+            std::memcpy(s_membership_mac, monitor.mac, 6);
+            s_membership_snoop.store(true);
+            monitor.transition = true;
+            monitor.reports = 0;
+            UdpFixtureRestore restore{session, Test::LinkRecovery};
+            if (!session.config.assist(Test::LinkRecovery, false, session.stop, session.config.context,
+                                       RawUdpMonitor::assist_poll, &monitor))
+                return Result::CouldNotRun;
+            monitor.observing_withdrawal = true;
+            monitor.withdrawal_deadline_us = esp_timer_get_time() +
+                                              static_cast<int64_t>(session.config.withdrawal_ms) * 1000;
+            monitor.service_after_withdrawal = 0;
+            const int64_t withdrawal_end = monitor.withdrawal_deadline_us +
+                                           static_cast<int64_t>(session.config.timeout_ms) * 1000;
+            const bool observation_healthy = monitor.wait(withdrawal_end);
+            monitor.observing_withdrawal = false;
+            const bool dut_withdrew_service = monitor.service_after_withdrawal == 0;
+            session.evidence.add("DUT PTP service packets after withdrawal bound=%lu; bound=%lu ms; "
+                                 "additional silence observation=%lu ms.\n",
+                                 static_cast<unsigned long>(monitor.service_after_withdrawal),
+                                 static_cast<unsigned long>(session.config.withdrawal_ms),
+                                 static_cast<unsigned long>(session.config.timeout_ms));
+            const bool restored = restore.restore(session.config.automated_assist ? nullptr : RawUdpMonitor::assist_poll,
+                                                  session.config.automated_assist ? nullptr : &monitor);
+            if (!observation_healthy || !restored)
+                return Result::CouldNotRun;
+            if (s_generation.load() != monitor.generation || !s_link_up.load() ||
+                session.config.link_generation->load() != session.generation)
+            {
+                session.evidence.add("Tester Ethernet link changed during the DUT-path cycle; membership result is inconclusive.\n");
+                return Result::CouldNotRun;
+            }
+            monitor.transition = false;
+            if (!monitor.wait(esp_timer_get_time() + 12000000))
+                return Result::CouldNotRun;
+            const uint32_t startup = monitor.reports;
+            monitor.reports = 0;
+            uint8_t query[96], source[16]{};
+            if (channel.family == AF_INET)
+            {
+                esp_netif_ip_info_t local{};
+                if (esp_netif_get_ip_info(session.config.netif, &local) != ESP_OK || !local.ip.addr)
+                    return Result::CouldNotRun;
+                std::memcpy(source, &local.ip.addr, 4);
+            }
+            else
+            {
+                esp_ip6_addr_t local{};
+                if (esp_netif_get_ip6_linklocal(session.config.netif, &local) != ESP_OK)
+                    return Result::CouldNotRun;
+                std::memcpy(source, local.addr, 16);
+            }
+            const size_t length = make_membership_query(query, session.local_mac, source, channel.family == AF_INET6);
+            if (esp_eth_transmit(s_ethernet, query, static_cast<uint32_t>(length)) != ESP_OK ||
+                !monitor.wait(esp_timer_get_time() + 2000000))
+                return Result::CouldNotRun;
+            session.evidence.add("Raw DUT MAC %02x:%02x:%02x:%02x:%02x:%02x IPv%u membership: startup reports=%lu; "
+                                 "general-query responses (1 s max-response, 2 s capture)=%lu. "
+                                 "Only valid IGMP/MLD checksummed PTP-group reports from DUT MAC count, not tester/other groups.\n",
+                                 monitor.mac[0], monitor.mac[1], monitor.mac[2], monitor.mac[3], monitor.mac[4], monitor.mac[5],
+                                 channel.family == AF_INET6 ? 6U : 4U, static_cast<unsigned long>(startup),
+                                 static_cast<unsigned long>(monitor.reports));
+            if (!session.drain())
+                return Result::CouldNotRun;
+            const bool membership_ok = startup && monitor.reports;
+            s_membership_snoop.store(false);
+            s_udp_snoop_families.store(0);
+            reset_udp_observation(channel, false);
+            if (collect_udp(session, UdpTest::DelayExchange, session.config.recovery_ms, false) != Result::Pass ||
+                !monitor.healthy())
+                return Result::CouldNotRun;
+            if (!dut_withdrew_service)
+                return Result::Fail;
+            return membership_ok ? Result::Pass : Result::CouldNotRun;
+        }
+
+        struct UdpHardwareState
+        {
+            Packet packet{};
+            Message master{};
+            std::array<Pair, 4> pairs{};
+            Pair current{};
+            std::array<UdpHardwareSample, MaxUdpHardwareSamples> samples{};
+        };
+
+        Result udp_hardware_family(UdpSession &session, UdpChannel &channel, UdpHardwareState &state)
+        {
+            const UdpConfig &config = session.config;
+            const bool ipv6 = channel.family == AF_INET6;
+            const unsigned version = ipv6 ? 6U : 4U;
+            uint8_t local_ip[16] = {};
+            if (ipv6)
+            {
+                esp_ip6_addr_t local{};
+                if (esp_netif_get_ip6_linklocal(config.netif, &local) != ESP_OK)
+                {
+                    session.evidence.add("IPv6 hardware timestamps: Could not run; Ethernet link-local address is unavailable.\n");
+                    return Result::CouldNotRun;
+                }
+                std::memcpy(local_ip, local.addr, 16);
+                std::memcpy(s_udp_snoop_ipv6, &channel.target6, 16);
+            }
+            else
+            {
+                esp_netif_ip_info_t local{};
+                if (esp_netif_get_ip_info(config.netif, &local) != ESP_OK || local.ip.addr == 0)
+                {
+                    session.evidence.add("IPv4 hardware timestamps: Could not run; Ethernet IPv4 address is unavailable.\n");
+                    return Result::CouldNotRun;
+                }
+                std::memcpy(local_ip, &local.ip.addr, 4);
+                std::memcpy(s_udp_snoop_ipv4, &channel.target4.s_addr, 4);
+            }
+            state = UdpHardwareState{};
+            xQueueReset(s_queue);
+            const uint32_t initial_drops = s_drops.load();
+            struct SnoopGuard
+            {
+                ~SnoopGuard() { s_udp_snoop_families.store(0); }
+            } snoop_guard;
+            s_udp_snoop_families.store(ipv6 ? 2 : 1);
+
+            bool locked = false;
+            bool source_changed = false;
+            bool outstanding = false;
+            bool transmit_failed = false;
+            esp_err_t transmit_error = ESP_OK;
+            uint16_t sequence = 0;
+            uint16_t identification = static_cast<uint16_t>(channel.next_sequence * 31U);
+            int64_t request_deadline_us = 0;
+            int64_t next_request_us = 0;
+            Timestamp transmit{};
+            Timestamp first_origin{};
+            Timestamp first_receive{};
+            size_t count = 0;
+            uint32_t packets = 0, syncs = 0, sync_hardware = 0, requests = 0, transmit_hardware = 0;
+            uint32_t responses = 0, timeouts = 0, invalid = 0, port_faults = 0;
+            const size_t required = config.samples;
+            const int64_t deadline_us = esp_timer_get_time() +
+                                        (static_cast<int64_t>(config.timeout_ms) + config.observation_ms) * 1000;
+            int64_t next_drain_us = 0;
+            while (count < required && session.healthy())
+            {
+                int64_t now = esp_timer_get_time();
+                if (now >= deadline_us)
+                    break;
+                // The sockets stay joined (IGMP/MLD) but their copies are unused here.
+                if (now >= next_drain_us)
+                {
+                    if (!session.drain())
+                        break;
+                    next_drain_us = now + 20000;
+                }
+                if (outstanding && now > request_deadline_us)
+                {
+                    ++timeouts;
+                    outstanding = false;
+                }
+                if (xQueueReceive(s_queue, &state.packet, pdMS_TO_TICKS(10)) != pdTRUE)
+                    continue;
+                const Packet &packet = state.packet;
+                if (packet.udp_ipv6 != ipv6 || packet.oversized || packet.length < 14)
+                    continue;
+                Message message{};
+                if (parse_message(packet.frame + 14, packet.length - 14, config.domain, message) != ParseResult::Valid)
+                    continue;
+                ++packets;
+                if (message.type == 11)
+                {
+                    if (!locked)
+                    {
+                        state.master = message;
+                        locked = true;
+                    }
+                    else if (std::memcmp(state.master.source, message.source, 10) != 0)
+                        source_changed = true;
+                    continue;
+                }
+                if (!locked || std::memcmp(state.master.source, message.source, 10) != 0 ||
+                    message.minor_version != state.master.minor_version)
+                    continue;
+                if (message.type == 0 || message.type == 8)
+                {
+                    if (message.type == 0)
+                    {
+                        if (packet.udp_port != UdpEventPortNumber)
+                        {
+                            ++port_faults;
+                            continue;
+                        }
+                        ++syncs;
+                        sync_hardware += packet.hardware_timestamp ? 1 : 0;
+                    }
+                    Pair completed{};
+                    if (!match_pair(state.pairs, message, packet, completed))
+                        continue;
+                    now = esp_timer_get_time();
+                    if (!completed.reception.hardware_timestamp || !udp_timestamp_present(completed.follow.timestamp) ||
+                        outstanding || now < next_request_us)
+                        continue;
+                    uint8_t payload[44];
+                    sequence = ++channel.next_sequence;
+                    const size_t payload_length = make_udp_delay_request(payload, session.local_mac, channel.observation.requester,
+                                                                         config.domain, state.master.minor_version, sequence);
+                    uint8_t frame[128];
+                    const size_t frame_length = make_raw_udp_event_frame(frame, sizeof(frame), ipv6, session.local_mac, local_ip,
+                                                                         payload, payload_length, ++identification);
+                    if (frame_length == 0)
+                    {
+                        transmit_failed = true;
+                        transmit_error = ESP_ERR_INVALID_SIZE;
+                        break;
+                    }
+                    ++requests;
+                    next_request_us = now + static_cast<int64_t>(config.request_interval_ms) * 1000;
+                    eth_mac_time_t hardware_time{};
+                    transmit_error = esp_eth_transmit_ctrl_vargs(s_ethernet, &hardware_time, 2, frame,
+                                                                 static_cast<uint32_t>(frame_length));
+                    if (transmit_error != ESP_OK)
+                    {
+                        transmit_failed = true;
+                        break;
+                    }
+                    if ((hardware_time.seconds == 0 && hardware_time.nanoseconds == 0) ||
+                        hardware_time.nanoseconds >= 1000000000U)
+                        continue;
+                    ++transmit_hardware;
+                    transmit.seconds = hardware_time.seconds;
+                    transmit.nanoseconds = hardware_time.nanoseconds;
+                    state.current = completed;
+                    outstanding = true;
+                    request_deadline_us = esp_timer_get_time() + static_cast<int64_t>(config.response_window_ms) * 1000;
+                }
+                else if (message.type == 9 && outstanding &&
+                         match_delay_response(message, state.master.source, state.master.minor_version, sequence,
+                                              channel.observation.requester))
+                {
+                    outstanding = false;
+                    if (packet.received_us > request_deadline_us)
+                    {
+                        ++timeouts;
+                        continue;
+                    }
+                    if (!udp_timestamp_present(message.timestamp))
+                    {
+                        ++invalid;
+                        continue;
+                    }
+                    ++responses;
+                    const Pair &pair = state.current;
+                    const long double sync_correction = static_cast<long double>(pair.sync.correction) / 65536.0L +
+                                                        static_cast<long double>(pair.follow.correction) / 65536.0L;
+                    const long double delay_correction = static_cast<long double>(message.correction) / 65536.0L;
+                    if (count == 0)
+                    {
+                        first_origin = pair.follow.timestamp;
+                        first_receive = pair.reception.timestamp;
+                    }
+                    UdpHardwareSample sample{};
+                    sample.master_sync_ns = difference_ns(pair.follow.timestamp, first_origin) + sync_correction;
+                    sample.local_sync_ns = difference_ns(pair.reception.timestamp, first_receive);
+                    sample.master_interval_ns = difference_ns(message.timestamp, pair.follow.timestamp) -
+                                                sync_correction - delay_correction;
+                    sample.local_interval_ns = difference_ns(transmit, pair.reception.timestamp);
+                    const long double limit = PairLifetimeUs * 1000.0L;
+                    if (!std::isfinite(sample.master_interval_ns) || !std::isfinite(sample.local_interval_ns) ||
+                        sample.local_interval_ns < 0 || sample.local_interval_ns > limit ||
+                        sample.master_interval_ns < -limit || sample.master_interval_ns > limit)
+                    {
+                        ++invalid;
+                        continue;
+                    }
+                    state.samples[count++] = sample;
+                }
+            }
+            s_udp_snoop_families.store(0);
+            const uint32_t drops = s_drops.load() - initial_drops;
+            const char *reason = nullptr;
+            Result result = Result::CouldNotRun;
+            UdpHardwareSummary summary{};
+            if (transmit_failed)
+                reason = "raw Delay_Req transmission through the EMAC failed";
+            else if (session.interrupted || !session.healthy())
+                reason = "observation interrupted";
+            else if (source_changed)
+                reason = "the selected master's identity changed during the observation";
+            else if (!locked || syncs == 0)
+                reason = "the selected master's UDP Announce/Sync frames were not captured at the tester EMAC";
+            else if (sync_hardware == 0)
+                reason = "the tester EMAC returned no hardware RX timestamp for any UDP Sync (tester-side limitation)";
+            else if (requests != 0 && transmit_hardware == 0)
+                reason = "the tester EMAC returned no hardware TX timestamp for any raw UDP Delay_Req (tester-side limitation)";
+            else if (drops != 0 && count < required)
+                reason = "the bounded RX queue overflowed before enough samples were collected";
+            else
+            {
+                result = classify_udp_hardware(state.samples.data(), count, required,
+                                               static_cast<long double>(config.hardware_max_delay_ns),
+                                               static_cast<long double>(config.hardware_max_spread_ns), summary);
+                if (count < required)
+                    reason = "fewer complete hardware-timestamped exchanges than required";
+            }
+            session.evidence.add(
+                "IPv%u hardware timestamps: %s; EMAC-captured selected packets=%lu; Sync=%lu (tester hardware RX timestamped=%lu); "
+                "Sync on wrong port=%lu; raw Delay_Req=%lu (tester hardware TX timestamped=%lu); matched Delay_Resp=%lu; "
+                "response timeouts=%lu; invalid exchanges=%lu; RX queue drops=%lu; samples=%u/%u.\n",
+                version, result == Result::Pass ? "Pass" : result == Result::Fail ? "Fail"
+                                                                                  : "Could not run",
+                static_cast<unsigned long>(packets), static_cast<unsigned long>(syncs), static_cast<unsigned long>(sync_hardware),
+                static_cast<unsigned long>(port_faults), static_cast<unsigned long>(requests),
+                static_cast<unsigned long>(transmit_hardware), static_cast<unsigned long>(responses),
+                static_cast<unsigned long>(timeouts), static_cast<unsigned long>(invalid), static_cast<unsigned long>(drops),
+                static_cast<unsigned>(count), static_cast<unsigned>(required));
+            if (reason != nullptr)
+                session.evidence.add("IPv%u: %s%s%s.\n", version, reason, transmit_failed ? ": " : "",
+                                     transmit_failed ? esp_err_to_name(transmit_error) : "");
+            if (summary.count != 0 && reason == nullptr)
+                session.evidence.add(
+                    "IPv%u mean path delay (symmetric-path assumption%s): median=%.3f us; interquartile spread=%.3f us; "
+                    "min=%.3f us; max=%.3f us; tester PHC rate offset from master=%+.3f ppm; "
+                    "max master Sync vs tester RX timeline deviation=%.3f us. "
+                    "Limits: 0 <= median <= %.3f us; spread <= %.3f us; |rate offset| <= %.0f ppm; "
+                    "timeline deviation <= %.3f us.\n",
+                    version, summary.rate_estimated ? ", rate-corrected" : ", rate not estimated (short span)",
+                    static_cast<double>(summary.median_ns / 1000.0L), static_cast<double>(summary.spread_ns / 1000.0L),
+                    static_cast<double>(summary.minimum_ns / 1000.0L), static_cast<double>(summary.maximum_ns / 1000.0L),
+                    static_cast<double>(summary.rate_offset_ppm),
+                    static_cast<double>(summary.max_sync_timeline_deviation_ns / 1000.0L),
+                    static_cast<double>(config.hardware_max_delay_ns) / 1000.0,
+                    static_cast<double>(config.hardware_max_spread_ns) / 1000.0,
+                    static_cast<double>(MaxUdpHardwareRateOffsetPpm),
+                    static_cast<double>(MaxMasterSyncTimelineDeviationNs / 1000.0L));
+            if (locked)
+            {
+                char description[768];
+                announce_text(state.master, description, sizeof(description), "L3 UDP observer (EMAC capture)");
+                session.evidence.add("IPv%u selected master: %s\n", version, description);
+            }
+            return result;
+        }
+
+        Result udp_hardware(UdpSession &session)
+        {
+            session.evidence.add(
+                "Hardware-timestamp E2E over L3 UDP: the tester EMAC hardware-timestamps the selected master's UDP Sync on "
+                "receipt (t2) and sends raw-frame UDP Delay_Req messages with hardware TX timestamps (t3); the master supplies "
+                "t1 (Follow_Up) and t4 (Delay_Resp). The test checks path-delay consistency and the master's Sync "
+                "timeline against the tester's hardware RX timeline; this cannot attest the master's timestamp source.\n");
+#if !(SOC_EMAC_IEEE1588V2_SUPPORTED && CONFIG_ETH_USE_ESP32_EMAC)
+            session.evidence.add("This tester's Ethernet MAC has no IEEE 1588 timestamp unit; hardware timestamps cannot be verified.\n");
+            return Result::CouldNotRun;
+#else
+            if (!s_ready.load() || s_ethernet == nullptr || s_queue == nullptr || s_run_mutex == nullptr)
+            {
+                session.evidence.add("The tester's PTP hardware-timestamp engine is not initialized.\n");
+                return Result::CouldNotRun;
+            }
+            if (xSemaphoreTake(s_run_mutex, 0) != pdTRUE)
+            {
+                session.evidence.add("Another PTP L2 operation holds the tester's timestamp engine.\n");
+                return Result::CouldNotRun;
+            }
+            struct EngineGuard
+            {
+                esp_eth_mac_t *mac = nullptr;
+                ~EngineGuard()
+                {
+                    s_udp_snoop_families.store(0);
+                    if (mac != nullptr && esp_eth_mac_enable_ts4all(mac, false) != ESP_OK)
+                        ESP_LOGW("ptp_udp_tester", "Restoring EMAC timestamp filtering failed");
+                    xQueueReset(s_queue);
+                    xSemaphoreGive(s_run_mutex);
+                }
+            } guard;
+            esp_eth_mac_t *mac = nullptr;
+            if (esp_eth_get_mac_instance(s_ethernet, &mac) != ESP_OK || mac == nullptr ||
+                esp_eth_mac_enable_ts4all(mac, true) != ESP_OK)
+            {
+                session.evidence.add("Cannot enable EMAC receive timestamping for UDP frames.\n");
+                return Result::CouldNotRun;
+            }
+            guard.mac = mac;
+            auto state = std::unique_ptr<UdpHardwareState>(new (std::nothrow) UdpHardwareState{});
+            if (!state)
+            {
+                session.evidence.add("Insufficient memory for the hardware-timestamp exchange.\n");
+                return Result::CouldNotRun;
+            }
+            Result result = Result::Pass;
+            for (size_t index = 0; index < session.count; ++index)
+            {
+                const Result family = udp_hardware_family(session, session.channels[index], *state);
+                if (family == Result::CouldNotRun)
+                    result = Result::CouldNotRun;
+                else if (family == Result::Fail && result == Result::Pass)
+                    result = Result::Fail;
+            }
+            session.evidence.add(
+                "The tester PHC is free-running (not disciplined), so no clock offset or accuracy is claimed; the rate "
+                "difference is estimated from Sync timestamps. A software-timestamped master normally shows a negative, "
+                "implausible, or tens-of-microseconds-wide path delay. Packet capture and an independent PPS/phase "
+                "reference are still required for accuracy claims.\n");
+            return result;
+#endif
         }
 #endif
     }
@@ -5722,8 +7694,12 @@ namespace ptp_tester
             return finish(Result::CouldNotRun, pending);
         if (const char *issue = policy_prerequisite(test, config))
             return finish(Result::CouldNotRun, issue);
-        if (test >= Test::Sustained)
+        if (test >= Test::Sustained && test != Test::HardwareTimestamps)
             return run_extended(test, config, stop, output, output_size);
+#if !(SOC_EMAC_IEEE1588V2_SUPPORTED && CONFIG_ETH_USE_ESP32_EMAC)
+        if (test == Test::HardwareTimestamps)
+            return finish(Result::CouldNotRun, "Tester EMAC does not support IEEE 1588 hardware timestamps.");
+#endif
         Authenticator auth;
         if (signed_policy(config) && configured_key(config) &&
             !auth.initialize(config.key_id, config.key_value, config.policy.spp))
@@ -5738,7 +7714,16 @@ namespace ptp_tester
         if (s_startup_restore.pending)
             return finish(Result::CouldNotRun, "Previous startup fixture is not restored; rerun startup listening for worker recovery verification.");
         if (s_timing_restore.pending)
-            return finish(Result::CouldNotRun, "Previous timing fixture is not restored; rerun candidate expiry (test 58) for recovery verification.");
+        {
+            char message[128];
+            if (config.timing_recovery_test_number != 0)
+                std::snprintf(message, sizeof(message),
+                              "Previous timing fixture is not restored; rerun candidate expiry (test %u) for recovery verification.",
+                              config.timing_recovery_test_number);
+            else
+                std::snprintf(message, sizeof(message), "Previous timing fixture is not restored; rerun candidate expiry for recovery verification.");
+            return finish(Result::CouldNotRun, message);
+        }
         if (s_foreign_cleanup.pending)
             return finish(Result::CouldNotRun, "Previous foreign-candidate cleanup incomplete; rerun the foreign-master policy and recovery test before dependent PTP tests.");
         if (stop.load())
@@ -5766,6 +7751,10 @@ namespace ptp_tester
         Timestamp transmit_time{};
         uint16_t request_sequence = 0;
         int64_t request_us = 0;
+        std::array<UdpHardwareSample, 4> hardware_samples{};
+        size_t hardware_sample_count = 0;
+        Timestamp first_master_sync{};
+        Timestamp first_local_sync{};
         uint32_t selected_packets = 0;
         uint32_t malformed = 0;
         uint32_t unsupported = 0;
@@ -5881,8 +7870,6 @@ namespace ptp_tester
                                   completed.reception.hardware_timestamp ? "hardware" : "software callback arrival (not wire time)");
                     return Result::Pass;
                 }
-                if (test == Test::Measurement && !completed.reception.hardware_timestamp)
-                    return finish(Result::CouldNotRun, "Measurement unavailable: Sync has no valid hardware RX timestamp. Software arrival is functional-only.");
                 if (stop.load() || esp_timer_get_time() >= deadline_us || !s_link_up.load() || s_generation.load() != generation)
                     return finish(Result::CouldNotRun, "Stopped, timed out, or link changed before Delay_Req; no request sent.");
                 uint8_t frame[MaxFrameSize] = {};
@@ -5912,8 +7899,6 @@ namespace ptp_tester
                     return Result::CouldNotRun;
                 }
                 request_sent = true;
-                if (test == Test::Measurement && !transmit_hardware)
-                    return finish(Result::CouldNotRun, "Measurement unavailable: Delay_Req hardware TX timestamp missing/late; software pre-send time is not substituted.");
                 continue;
             }
             if (request_sent && message.type == 9)
@@ -5937,17 +7922,87 @@ namespace ptp_tester
                                   transmit_hardware ? "hardware" : "software submission only (egress unknown)");
                     return Result::Pass;
                 }
+                const bool both_hardware = completed.reception.hardware_timestamp && transmit_hardware;
+                if (test == Test::HardwareTimestamps && !both_hardware)
+                {
+                    std::snprintf(output, output_size,
+                                  "Hardware E2E timestamping failed: tester Sync RX=%s; tester Delay_Req TX=%s; "
+                                  "master Follow_Up/Delay_Resp timestamps are wire values, not proof of master hardware.",
+                                  completed.reception.hardware_timestamp ? "hardware" : "missing",
+                                  transmit_hardware ? "hardware" : "missing");
+                    return Result::Fail;
+                }
                 Measurement measurement{};
-                if (!calculate_measurement(completed, transmit_time, message, measurement))
-                    return finish(Result::CouldNotRun, "Measurement unusable: clock discontinuity, stale exchange, or implausible/negative path delay. No accuracy claim.");
+                const bool valid = calculate_fallback_measurement(completed, transmit_time, request_us,
+                                                                  transmit_hardware, message, measurement);
+                if (test == Test::HardwareTimestamps)
+                {
+                    if (!valid || message.timestamp.seconds == 0 || completed.follow.timestamp.seconds == 0)
+                        return finish(Result::Fail, "Hardware E2E failed: missing master t1/t4 or implausible/negative path delay with tester hardware t2/t3.");
+                    if (hardware_sample_count == 0)
+                    {
+                        first_master_sync = completed.follow.timestamp;
+                        first_local_sync = completed.reception.timestamp;
+                    }
+                    UdpHardwareSample &sample = hardware_samples[hardware_sample_count++];
+                    const long double sync_correction = static_cast<long double>(completed.sync.correction) / 65536.0L +
+                                                        static_cast<long double>(completed.follow.correction) / 65536.0L;
+                    const long double delay_correction = static_cast<long double>(message.correction) / 65536.0L;
+                    sample.master_sync_ns = difference_ns(completed.follow.timestamp, first_master_sync) + sync_correction;
+                    sample.local_sync_ns = difference_ns(completed.reception.timestamp, first_local_sync);
+                    sample.master_interval_ns = difference_ns(message.timestamp, completed.follow.timestamp) -
+                                                sync_correction - delay_correction;
+                    sample.local_interval_ns = difference_ns(transmit_time, completed.reception.timestamp);
+                    if (hardware_sample_count < hardware_samples.size())
+                    {
+                        pair_complete = false;
+                        request_sent = false;
+                        transmit_hardware = false;
+                        continue;
+                    }
+                    UdpHardwareSummary summary{};
+                    const Result result = classify_udp_hardware(hardware_samples.data(), hardware_sample_count,
+                                                                hardware_samples.size(), 100000.0L, 2000.0L, summary);
+                    std::snprintf(output, output_size,
+                                  "L2 hardware E2E: %u matched samples; tester Sync RX/Delay_Req TX=hardware; "
+                                  "master t1/t4 supplied on wire; symmetric-path median=%.3f us, "
+                                  "interquartile spread=%.3f us, PHC/master rate offset=%+.3f ppm, "
+                                  "max master Sync vs tester RX timeline deviation=%.3f us "
+                                  "(limits: 0..100 us, spread <= 2 us, rate <= 1000 ppm, timeline <= 1000 us). "
+                                  "Master hardware timestamp source cannot be independently verified from wire values; "
+                                  "no synchronization-accuracy claim; authentication=%s.",
+                                  static_cast<unsigned>(hardware_sample_count),
+                                  static_cast<double>(summary.median_ns / 1000.0L),
+                                  static_cast<double>(summary.spread_ns / 1000.0L),
+                                  static_cast<double>(summary.rate_offset_ppm),
+                                  static_cast<double>(summary.max_sync_timeline_deviation_ns / 1000.0L),
+                                  announce.authenticated ? "HMAC-SHA256-128 verified" : "unsigned");
+                    return result;
+                }
+                if (!valid)
+                {
+                    std::snprintf(output, output_size,
+                                  "Measurement failed: unusable or negative path delay; Sync RX=%s; Delay_Req TX=%s; "
+                                  "calculation=%s; master timestamps supplied on wire (hardware/software unknown). No accuracy claim.",
+                                  completed.reception.hardware_timestamp ? "hardware" : "software callback arrival",
+                                  transmit_hardware ? "hardware" : "software pre-send",
+                                  both_hardware ? "PHC" : "software monotonic for both local events");
+                    return Result::Fail;
+                }
                 std::snprintf(output, output_size,
-                              "Single hardware-timestamp E2E sample, symmetric-path assumption: mean path delay=%.3f us; "
-                              "local PHC minus master's %s timescale=%.3f us; corrections included at 1/65536 ns scale. "
-                              "PHC is not disciplined by this tester; offset is not UTC-converted. "
+                              "Single %s E2E sample, symmetric-path assumption: mean path delay=%.3f us; "
+                              "local %s minus master's %s timescale=%.3f us; corrections included at 1/65536 ns scale. "
+                              "Sync RX=%s; Delay_Req TX=%s; %s offset is not UTC-converted. "
+                              "Master timestamps are supplied on wire (hardware/software unknown). "
                               "Not a nanosecond precision/accuracy claim; authentication=%s.",
+                              both_hardware ? "hardware-timestamp" : "software-fallback",
                               static_cast<double>(measurement.mean_path_delay_ns / 1000.0L),
+                              both_hardware ? "PHC" : "software monotonic clock",
                               (announce.flags & PtpTimescaleFlag) != 0 ? "PTP/TAI" : "arbitrary",
                               static_cast<double>(measurement.local_minus_master_ns / 1000.0L),
+                              completed.reception.hardware_timestamp ? "hardware" : "software callback arrival",
+                              transmit_hardware ? "hardware" : "software pre-send",
+                              both_hardware ? "PHC is not disciplined by this tester;" : "Software clock is not disciplined by this tester;",
                               announce.authenticated ? "HMAC-SHA256-128 verified" : "unsigned");
                 return Result::Pass;
             }
@@ -5956,6 +8011,16 @@ namespace ptp_tester
             return finish(Result::CouldNotRun, "PTP test stopped.");
         if (!s_link_up.load() || s_generation.load() != generation || s_drops.load() != initial_drops)
             return finish(Result::CouldNotRun, "Link changed or bounded RX queue overflowed; test is inconclusive.");
+        if (test == Test::HardwareTimestamps)
+        {
+            std::snprintf(output, output_size,
+                          "Hardware E2E failed: %u/%u complete hardware-timestamped exchanges before %u ms timeout; "
+                          "selected L2 packets=%u, malformed=%u, unsupported=%u, mismatches=%u.",
+                          static_cast<unsigned>(hardware_sample_count), static_cast<unsigned>(hardware_samples.size()),
+                          static_cast<unsigned>(config.timeout_ms), static_cast<unsigned>(selected_packets),
+                          static_cast<unsigned>(malformed), static_cast<unsigned>(unsupported), static_cast<unsigned>(mismatches));
+            return Result::Fail;
+        }
         std::snprintf(output, output_size,
                       "Timeout after %u ms: selected L2 packets=%u, malformed=%u, unsupported=%u, mismatches=%u; "
                       "Announce=%s, two-step pair=%s, Delay_Req=%s. Domain=%u; VLAN/other profiles unsupported; IP is irrelevant.",

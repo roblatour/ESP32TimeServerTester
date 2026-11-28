@@ -38,6 +38,7 @@ namespace
         bool matches(const Config &) { return same_target; }
         void completed(bool recovered) { pending = !recovered; }
     } s_foreign_cleanup;
+    Lease s_startup_restore;
     int64_t s_now = 0;
     unsigned s_pulls = 0;
     unsigned s_recoveries = 0;
@@ -66,7 +67,22 @@ namespace
             }
             return true;
         }
-        void rebase() {}
+        bool learn_result = true;
+        bool control_result = true;
+        unsigned rebase_calls = 0;
+        unsigned learn_calls = 0;
+        unsigned control_calls = 0;
+        void rebase() { ++rebase_calls; }
+        bool learn(uint32_t timeout_ms)
+        {
+            ++learn_calls;
+            return timeout_ms == config.recovery_ms && learn_result;
+        }
+        bool control()
+        {
+            ++control_calls;
+            return control_result;
+        }
         void progress(const char *) {}
         bool pull(Packet &, int64_t deadline)
         {
@@ -85,6 +101,7 @@ namespace
     }
 
 #include "ptp_skip_cleanup_production.inc"
+#include "ptp_startup_restore_production.inc"
 
     void check(bool condition, const char *message)
     {
@@ -94,6 +111,7 @@ namespace
     void reset()
     {
         s_foreign_cleanup = {};
+        s_startup_restore = {};
         s_stop.store(false);
         s_now = 0;
         s_pulls = s_recoveries = 0;
@@ -138,7 +156,34 @@ int main()
         s_foreign_cleanup.same_target = false;
         check(!cleanup_foreign(session, evidence) && s_pulls == 0 && s_foreign_cleanup.pending,
               "a different DUT cannot clear retained cleanup");
-        std::puts("PASS: PTP skip cleanup: 5 scenarios, 0 failures");
+
+        reset();
+        evidence = {};
+        s_startup_restore.pending = true;
+        Session recovered{config, s_stop};
+        check(verify_startup_restore(recovered, evidence) && !s_startup_restore.pending &&
+                  recovered.learn_calls == 1 && recovered.control_calls == 1 && recovered.rebase_calls == 2,
+              "fresh Announce and positive Delay control clear interrupted startup recovery");
+
+        reset();
+        evidence = {};
+        s_startup_restore.pending = true;
+        Session no_announce{config, s_stop};
+        no_announce.learn_result = false;
+        check(!verify_startup_restore(no_announce, evidence) && s_startup_restore.pending &&
+                  no_announce.learn_calls == 1 && no_announce.control_calls == 0,
+              "missing fresh Announce keeps interrupted startup recovery blocked");
+
+        reset();
+        evidence = {};
+        s_startup_restore.pending = true;
+        Session no_delay{config, s_stop};
+        no_delay.control_result = false;
+        check(!verify_startup_restore(no_delay, evidence) && s_startup_restore.pending &&
+                  no_delay.learn_calls == 1 && no_delay.control_calls == 1,
+              "missing positive Delay control keeps interrupted startup recovery blocked");
+
+        std::puts("PASS: PTP skip cleanup/startup restore: 8 scenarios, 0 failures");
         return 0;
     }
     catch (const std::exception &error)

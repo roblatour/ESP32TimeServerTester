@@ -25,6 +25,7 @@ bool s_physical_leds_on = true, s_startup_logged = false;
 led_strip_handle_t s_led_strip = nullptr;
 std::atomic<bool> s_ethernet_link_known{false}, s_ethernet_connected{false};
 std::atomic<bool> s_tests_running{false};
+bool s_test_leds_flash_on = true;
 bool s_ote_in_progress = false;
 enum class StatusColor { Blue, Green, Yellow, Red, Off, Orange };
 struct led_strip_config_t
@@ -162,6 +163,7 @@ void reset()
     s_ethernet_link_known = false;
     s_ethernet_connected = false;
     s_tests_running = false;
+    s_test_leds_flash_on = true;
     s_ote_in_progress = false;
 }
 httpd_req_t request_for(const std::string &body)

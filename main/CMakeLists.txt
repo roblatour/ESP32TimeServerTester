@@ -1,13 +1,19 @@
 idf_component_register(
-    SRCS "main.cpp" "app_metadata.cpp" "ptp_tester.cpp" "ptp_auth.cpp" "custom/native_ote.cpp"
+    SRCS "main.cpp" "app_metadata.cpp" "ptp_tester.cpp" "ptp_auth.cpp" "custom/native_ote.cpp" "nothrow_new.cpp"
     EMBED_FILES "favicon.ico"
     INCLUDE_DIRS "."
-    REQUIRES esp_eth esp_event esp_netif esp_http_server esp_timer nvs_flash mdns lwip mbedtls driver
+    REQUIRES esp_eth esp_event esp_netif esp_http_server esp_timer nvs_flash mdns lwip mbedtls driver esp_driver_gpio
              app_update bootloader_support esp_app_format
 )
 
-string(TIMESTAMP BUILD_DATE "%Y-%m-%d")
-string(TIMESTAMP BUILD_TIME "%H:%M:%S")
+set(_build_timestamp_header "${CMAKE_CURRENT_BINARY_DIR}/app_build_timestamp.h")
+execute_process(COMMAND ${CMAKE_COMMAND} -DOUTPUT=${_build_timestamp_header}
+                        -P "${CMAKE_CURRENT_LIST_DIR}/BuildTimestamp.cmake")
+add_custom_target(app_build_timestamp
+    COMMAND ${CMAKE_COMMAND} -DOUTPUT=${_build_timestamp_header} -P "${CMAKE_CURRENT_LIST_DIR}/BuildTimestamp.cmake"
+    BYPRODUCTS "${_build_timestamp_header}"
+    VERBATIM)
+add_dependencies(${COMPONENT_LIB} app_build_timestamp)
 execute_process(
     COMMAND git rev-parse --short HEAD
     WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
@@ -33,7 +39,5 @@ target_compile_definitions(${COMPONENT_TARGET} PRIVATE
     APP_COPYRIGHT="Copyright Rob Latour, 2026"
     APP_LICENSE="MIT"
     APP_HOMEPAGE="https://github.com/roblatour/ESP32TimeServerTester"
-    APP_BUILD_DATE="${BUILD_DATE}"
-    APP_BUILD_TIME="${BUILD_TIME}"
     APP_GIT_SHA="${GIT_SHA}"
 )

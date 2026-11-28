@@ -5,6 +5,7 @@
 //
 
 #include "app_metadata.h"
+#include "app_build_timestamp.h"
 
 static const app_metadata_t metadata = {
     APP_PROJECT_NAME, APP_VERSION, APP_COPYRIGHT, APP_LICENSE, APP_HOMEPAGE,

@@ -51,6 +51,24 @@ namespace
     void (*s_on_invalid)() = nullptr;
 
     int64_t esp_timer_get_time() { return s_now; }
+    using ssize_t = std::ptrdiff_t;
+    unsigned s_receives = 0;
+    bool s_reply_available = false;
+    bool s_cancel_on_receive = false;
+    ssize_t recvfrom(int, uint8_t *response, size_t capacity, int, void *, void *)
+    {
+        ++s_receives;
+        s_now += 25000;
+        if (s_cancel_on_receive)
+            s_stop_tests_requested.store(true);
+        if (s_reply_available && capacity > 0)
+        {
+            response[0] = 42;
+            return 1;
+        }
+        errno = EAGAIN;
+        return -1;
+    }
     void vTaskDelay(TickType_t)
     {
         ++s_delays;
@@ -61,8 +79,19 @@ namespace
     void xSemaphoreGive(SemaphoreHandle_t) { ++s_signals; }
     void vTaskDelete(void *) {}
 
+    struct NtpInvalidReply
+    {
+        bool captured = false;
+        size_t length = 0;
+        uint8_t li_vn_mode = 0;
+        uint8_t stratum = 0;
+        char reference_id[5] = {};
+        bool origin_matched = false;
+    };
+
     bool ntp_exchange(int family, uint8_t, char *, size_t, uint32_t, int *failure,
-                      const std::atomic<bool> *, const symmetric_key_t *key)
+                      const std::atomic<bool> *, const symmetric_key_t *key,
+                      bool * = nullptr, NtpInvalidReply * = nullptr)
     {
         ++s_controls;
         ++s_family_controls[family == AF_INET ? 0 : 1];
@@ -126,6 +155,8 @@ namespace
         s_ethernet_connected.store(true);
         s_tester_link_generation.store(7);
         s_now = 1000000;
+        s_receives = 0;
+        s_reply_available = s_cancel_on_receive = false;
         s_controls = s_invalid = s_unsigned = s_delays = s_signals = 0;
         s_signed_controls = s_unsigned_controls = s_failed_control = 0;
         s_family_controls[0] = s_family_controls[1] = 0;
@@ -351,6 +382,24 @@ int main()
         s_exchange_duration_us = 200000;
         combined_ntp_worker(&load);
         check(load.pacing_misses > 0, "client-side pacing misses are recorded under excessive NTP latency");
+    }
+    {
+        reset();
+        uint8_t response[128]{};
+        s_cancel_on_receive = true;
+        check(recv_ntp_response(1, response, sizeof(response)) == -1 && errno == ECANCELED && s_receives == 1,
+              "cancellation interrupts an outstanding NTP receive after one polling interval");
+        reset();
+        check(recv_ntp_response(1, response, sizeof(response)) == -1 && errno == ETIMEDOUT && s_receives == 120,
+              "a missing NTP response still times out after three seconds");
+        reset();
+        s_reply_available = true;
+        check(recv_ntp_response(1, response, sizeof(response)) == 1 && response[0] == 42 && s_receives == 1,
+              "an available NTP response is returned normally");
+        reset();
+        s_reply_available = s_cancel_on_receive = true;
+        check(recv_ntp_response(1, response, sizeof(response)) == -1 && errno == ECANCELED,
+              "a response arriving during cancellation cannot complete a stopped test");
     }
     std::printf("NTP policy/load workers: %u assertions, %u failures\n", assertions, failures);
     return failures == 0 ? 0 : 1;

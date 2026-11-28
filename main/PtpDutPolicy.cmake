@@ -126,15 +126,37 @@ function(ptp_extract_policy source_dir)
     if(qualification_us LESS 1 OR qualification_us GREATER 120000000)
         return()
     endif()
-    # Recognize the versioned GNSS-only ranked/legacy contract, not just its settings.
+    # Recognize the versioned timing/selection contract, not just its settings.
     if(current_contract)
+        string(FIND "${runtime}" "ptp_time_qualified(ptpL2HoldoverDurationUs)" transport_holdover)
+        if(transport_holdover GREATER_EQUAL 0)
+            set(provenance "public-source-contract-v3-not-runtime-attestation")
+            set(timing_markers
+                "ptp_time_qualified(ptpL2HoldoverDurationUs) && s_ptp_l2_tx_healthy.load(std::memory_order_acquire)"
+                "static bool ptp_time_qualified(int64_t holdover_duration_us)"
+                "const ntp_reply_status_t status = get_timing_reference_status(holdover_duration_us);"
+                "status.stratum != 1) return false;"
+                "const bool holdover = holdover_duration_us > 0")
+            # The holdover bound may be inline or via the named holdover_used_us term.
+            string(FIND "${runtime}" "pps_age_us - Gnss_Validity_Timeout_Us <= holdover_duration_us" inline_bound)
+            string(FIND "${runtime}"
+                "const int64_t holdover_used_us = pps_age_us > Gnss_Validity_Timeout_Us ? pps_age_us - Gnss_Validity_Timeout_Us : 0;"
+                named_bound_term)
+            string(FIND "${runtime}" "holdover_used_us <= holdover_duration_us" named_bound)
+            if(inline_bound LESS 0 AND (named_bound_term LESS 0 OR named_bound LESS 0))
+                return()
+            endif()
+        else()
+            set(timing_markers
+                "ptp_time_qualified() && s_ptp_l2_tx_healthy.load(std::memory_order_acquire)"
+                "status.stratum != 1 || status.holdover) return false;")
+        endif()
         set(runtime_markers
-            "ptp_time_qualified() && s_ptp_l2_tx_healthy.load(std::memory_order_acquire)"
+            ${timing_markers}
             "s_ptp_l2_master_selection.role(now_us) == ptp::SelectionRole::Master"
             "PTP_L2_MASTER_SELECTION_ENABLED != 0, PTP_L2_FOREIGN_ANNOUNCE_TIMEOUT_SECONDS * 1000000LL"
             "2000000LL << PTP_L2_LOG_ANNOUNCE_INTERVAL"
             "s_ptp_l2_master_selection.observe(parsed.announce_dataset, parsed.source_port_identity, parsed.sequence_id,"
-            "status.stratum != 1 || status.holdover) return false;"
             "gnss_timing_valid && last_gnss_valid_us > 0 && (now_us - last_gnss_valid_us) <= Gnss_Validity_Timeout_Us"
             "gnss_recent && !sync_stale && !faults.gnss_invalid"
             "last_pps_us > 0 && pps_age_us >= 0 && pps_age_us <= Gnss_Validity_Timeout_Us"

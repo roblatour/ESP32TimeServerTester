@@ -61,6 +61,13 @@ namespace ptp_tester
         StandbyExpiryUnqualified,
         SelectionNtpHoldover,
         SelectionNtpPolicyLoad,
+        HardwareTimestamps,
+        DomainIsolation,
+        MessageIntervals,
+        UnsupportedMessages,
+        ExtendedGnssLoss,
+        Ipv4NtpTimeConsistency,
+        Ipv6NtpTimeConsistency,
         Count,
         TimingRestore = 251,
         StartupRestore = 252,
@@ -118,20 +125,29 @@ namespace ptp_tester
         GnssRecovery,
         PpsRecovery,
         LinkRecovery,
-        RestartRecovery
+        RestartRecovery,
+        HardwareTimestamps,
+        Membership,
+        HeaderConformance,
+        TimeConsistency,
+        CrossTimeConsistency,
+        UnsupportedMessages,
+        ExtendedGnssLoss
     };
 
     constexpr bool udp_requires_operator(UdpTest test)
     {
-        return test >= UdpTest::GnssRecovery && test <= UdpTest::RestartRecovery;
+        return (test >= UdpTest::GnssRecovery && test <= UdpTest::RestartRecovery) ||
+               test == UdpTest::Membership || test == UdpTest::ExtendedGnssLoss;
     }
 
     constexpr bool udp_involves_ntp(UdpTest test)
     {
-        return test == UdpTest::CombinedLoad;
+        return test == UdpTest::CombinedLoad || test == UdpTest::TimeConsistency ||
+               test == UdpTest::CrossTimeConsistency;
     }
 
-    constexpr bool udp_compatible_with_firmware_mode(UdpTest test, FirmwareMode mode)
+    constexpr bool udp_compatible_with_timeserver_mode(UdpTest test, FirmwareMode mode)
     {
         if (udp_involves_ntp(test))
             return mode_has_ntp(mode) && mode_has_l3(mode);
@@ -194,13 +210,15 @@ namespace ptp_tester
                test == Test::ForeignCapacity || test == Test::SelectionNtpLoad ||
                test == Test::StandbyPpsRecovery || test == Test::StandbyLinkRecovery ||
                test == Test::StandbyRestartRecovery || test == Test::StandbyExpiryUnqualified ||
-               test == Test::SelectionNtpHoldover || test == Test::SelectionNtpPolicyLoad;
+               test == Test::SelectionNtpHoldover || test == Test::SelectionNtpPolicyLoad ||
+               test == Test::DomainIsolation;
     }
 
     constexpr bool requires_operator(Test test)
     {
         return (test >= Test::GnssRecovery && test <= Test::RestartRecovery) ||
-               is_standby_recovery(test) || test == Test::KeyRotation || test == Test::StartupListening;
+               is_standby_recovery(test) || test == Test::KeyRotation || test == Test::StartupListening ||
+               test == Test::ExtendedGnssLoss;
     }
 
     constexpr bool involves_ntp(Test test)
@@ -209,11 +227,22 @@ namespace ptp_tester
                test == Test::SelectionNtpHoldover || test == Test::SelectionNtpPolicyLoad;
     }
 
-    constexpr bool compatible_with_firmware_mode(Test test, FirmwareMode mode)
+    constexpr bool compares_ntp_time(Test test)
+    {
+        return test == Test::Ipv4NtpTimeConsistency || test == Test::Ipv6NtpTimeConsistency;
+    }
+
+    // involves_ntp() selects the bounded combined-load scenarios; this also covers NTP time comparisons.
+    constexpr bool requires_ntp_service(Test test)
+    {
+        return involves_ntp(test) || compares_ntp_time(test);
+    }
+
+    constexpr bool compatible_with_timeserver_mode(Test test, FirmwareMode mode)
     {
         if (test == Test::PtpOnly)
             return mode == FirmwareMode::PtpOnly;
-        if (involves_ntp(test))
+        if (requires_ntp_service(test))
             return mode_has_ntp(mode) && mode_has_l2(mode);
         return mode == FirmwareMode::Unknown || mode_has_l2(mode);
     }
@@ -329,11 +358,15 @@ namespace ptp_tester
         uint32_t foreign_quiet_ms = 0;
         uint32_t withdrawal_ms = 0;
         uint32_t recovery_ms = 60000;
-        FirmwareMode firmware_mode = FirmwareMode::Unknown;
+        uint32_t holdover_seconds = 0;
+        // Display number of the candidate-expiry test that clears a pending timing restoration; 0 if unknown.
+        unsigned timing_recovery_test_number = 0;
+        FirmwareMode timeserver_mode = FirmwareMode::Unknown;
         bool isolated_link = false;
         bool negative_enabled = false;
         bool suppression_enabled = false;
         bool assisted_enabled = false;
+        bool automated_assist = false;
         bool rotation_enabled = false;
         bool combined_enabled = false;
         bool no_ip_confirmed = false;
@@ -344,6 +377,8 @@ namespace ptp_tester
         void (*progress)(const char *text, void *context) = nullptr;
         void (*target_identity)(const char *text, void *context) = nullptr;
         void (*observation)(bool starting, void *context) = nullptr;
+        bool (*ntp_sample)(bool ipv6, uint64_t *utc_ntp, int64_t *sample_us,
+                           uint32_t *uncertainty_us, void *context) = nullptr;
         void *context = nullptr;
     };
 
@@ -361,6 +396,10 @@ namespace ptp_tester
         uint32_t request_interval_ms = 0;
         uint32_t withdrawal_ms = 0;
         uint32_t recovery_ms = 0;
+        uint32_t holdover_seconds = 0;
+        uint32_t hardware_max_delay_ns = 0;
+        uint32_t hardware_max_spread_ns = 0;
+        bool automated_assist = false;
         esp_netif_t *netif = nullptr;
         const std::atomic<bool> *link_up = nullptr;
         const std::atomic<uint32_t> *link_generation = nullptr;
@@ -368,6 +407,8 @@ namespace ptp_tester
                        AssistPoll poll, void *poll_context) = nullptr;
         void (*progress)(const char *text, void *context) = nullptr;
         void (*observation)(bool starting, void *context) = nullptr;
+        bool (*ntp_sample)(bool ipv6, uint64_t *utc_ntp, int64_t *sample_us,
+                           uint32_t *uncertainty_us, void *context) = nullptr;
         void *context = nullptr;
     };
 

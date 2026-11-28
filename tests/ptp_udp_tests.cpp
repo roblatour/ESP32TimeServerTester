@@ -104,6 +104,10 @@ namespace
         bool accept_invalid = false;
         bool mismatched_grandmaster = false;
         bool keep_service_on_fault = false;
+        int64_t fault_service_duration_us = 0;
+        int64_t service_stop_at = Never;
+        int64_t fault_at = 0;
+        int64_t restored_at = 0;
         bool foreign_announce = false;
         bool wrong_response_sequence = false;
         bool wrong_response_requester = false;
@@ -120,6 +124,14 @@ namespace
         Test assisted_action = Test::Count;
         int64_t cancel_at = Never;
         int64_t link_change_at = Never;
+        int hardware_calls = 0;
+        size_t hardware_requests_before = 0;
+        size_t hardware_families = 0;
+        Result hardware_result = Result::Pass;
+        bool qualified_times = false;
+        int64_t time_error_us = 0;
+        int ntp_calls = 0;
+        bool last_ntp6 = false;
     } sim;
 
     void reset()
@@ -140,13 +152,20 @@ namespace
 
     void put_timestamp(std::vector<uint8_t> &bytes, size_t offset)
     {
-        const uint64_t seconds = 1700000000;
+        const int64_t time_us = sim.now + sim.time_error_us;
+        const uint64_t seconds = 1700000000 + (sim.qualified_times ? 37 + time_us / 1000000 : 0);
         for (size_t index = 0; index < 6; ++index)
             bytes[offset + index] = static_cast<uint8_t>(seconds >> ((5 - index) * 8));
         bytes[offset + 6] = 0;
         bytes[offset + 7] = 0;
         bytes[offset + 8] = 0;
         bytes[offset + 9] = 5;
+        if (sim.qualified_times)
+        {
+            const uint32_t ns = static_cast<uint32_t>(time_us % 1000000) * 1000;
+            for (size_t index = 0; index < 4; ++index)
+                bytes[offset + 6 + index] = static_cast<uint8_t>(ns >> ((3 - index) * 8));
+        }
     }
 
     SimPacket message(int family, uint8_t type, uint16_t sequence)
@@ -183,6 +202,12 @@ namespace
             if (family == AF_INET6 && sim.mismatched_grandmaster)
                 bytes[53] ^= 0x40;
             bytes[63] = 0xa0;
+            if (sim.qualified_times)
+            {
+                bytes[7] = 0x0c;
+                bytes[45] = 37;
+                bytes[63] = 0x20;
+            }
         }
         if (family == AF_INET)
         {
@@ -373,6 +398,8 @@ namespace
         const int64_t end = sim.now + static_cast<int64_t>(timeout->tv_sec) * 1000000 + timeout->tv_usec;
         while (true)
         {
+            if (sim.now >= sim.service_stop_at)
+                sim.service = false;
             generate_due();
             FD_ZERO(read);
             int ready = 0;
@@ -385,6 +412,8 @@ namespace
             if (ready || sim.now >= end)
                 return ready;
             int64_t next = (std::min)({end, sim.cancel_at, sim.link_change_at});
+            if (sim.service)
+                next = (std::min)(next, sim.service_stop_at);
             for (const Pending &pending : sim.pending)
                 next = (std::min)(next, pending.when);
             if (sim.service)
@@ -531,6 +560,22 @@ namespace ptp_tester
         constexpr uint32_t MaxTimeoutMs = 120000;
         uint64_t s_request_nonce = 0;
 #include "ptp_udp_production.inc"
+
+        // The firmware EMAC exchange is hardware-only; this records that run_udp_test dispatches to it correctly.
+        Result udp_hardware(UdpSession &session)
+        {
+            ++sim.hardware_calls;
+            sim.hardware_requests_before = sim.sent.size();
+            sim.hardware_families = session.count;
+            session.evidence.add("Fake hardware-timestamp exchange.\n");
+            return sim.hardware_result;
+        }
+
+        Result udp_extended(UdpSession &session, UdpTest)
+        {
+            session.evidence.add("Raw EMAC unavailable in socket-only host fixture.\n");
+            return Result::CouldNotRun;
+        }
     }
 }
 
@@ -558,6 +603,8 @@ namespace
         if (restoration)
         {
             ++sim.restore_callbacks;
+            sim.restored_at = sim.now;
+            sim.service_stop_at = Never;
             sim.service = true;
             sim.next_announce[0] = sim.next_announce[1] = sim.now + 10000;
             sim.next_sync[0] = sim.next_sync[1] = sim.now + 20000;
@@ -565,6 +612,9 @@ namespace
         else
         {
             ++sim.fault_callbacks;
+            sim.fault_at = sim.now;
+            if (sim.fault_service_duration_us > 0)
+                sim.service_stop_at = sim.now + sim.fault_service_duration_us;
             if (!sim.keep_service_on_fault)
                 sim.service = false;
         }
@@ -586,6 +636,8 @@ namespace
         config.request_interval_ms = 100;
         config.withdrawal_ms = 1000;
         config.recovery_ms = 1500;
+        config.hardware_max_delay_ns = 100000;
+        config.hardware_max_spread_ns = 2000;
         config.netif = &netif;
         config.link_up = &link_up;
         config.link_generation = &generation;
@@ -796,14 +848,140 @@ namespace
               "service continuing past the withdrawal bound fails despite successful restoration");
         check(sim.restore_callbacks == 1, "failed withdrawal still requests restoration");
 
+        for (bool ipv6 : {false, true})
+        {
+            for (uint32_t holdover : {0U, 180U})
+            {
+                reset();
+                UdpConfig config = configuration(!ipv6, ipv6);
+                config.holdover_seconds = holdover;
+                config.withdrawal_ms = 5000;
+                sim.keep_service_on_fault = true;
+                sim.fault_service_duration_us = gnss_loss::PpsLossTimeoutUs +
+                                               static_cast<int64_t>(holdover) * 1000000;
+                check(execute(UdpTest::PpsRecovery, config, evidence) == Result::Pass,
+                      "PPS-only recovery permits service through configured holdover in both families");
+                const int64_t expected_bound = (std::max)(int64_t{5000000}, sim.fault_service_duration_us);
+                check(sim.restored_at - sim.fault_at >= expected_bound + config.timeout_ms * 1000LL,
+                      "PPS remains disconnected through holdover expiry and the complete silence window");
+                check(sim.assisted_action == Test::PpsRecovery && sim.restore_callbacks == 1,
+                      "holdover-aware recovery switches only the PPS path and restores it");
+                check(evidence.find(holdover ? "Effective withdrawal bound=183500 ms"
+                                             : "Effective withdrawal bound=5000 ms") != std::string::npos,
+                      "evidence reports the effective rather than the obsolete withdrawal bound");
+            }
+            reset();
+            UdpConfig config = configuration(!ipv6, ipv6);
+            config.holdover_seconds = 0;
+            check(execute(UdpTest::PpsRecovery, config, evidence) == Result::Pass &&
+                      evidence.find("Effective withdrawal bound=3500 ms") != std::string::npos,
+                  "a shorter recovery bound cannot precede PPS-loss detection");
+        }
+
+        reset();
+        sim.keep_service_on_fault = true;
+        sim.fault_service_duration_us = 4000000;
+        check(execute(UdpTest::GnssRecovery, configuration(true, false), evidence) == Result::Fail,
+              "UART-only GNSS recovery retains its configured withdrawal bound");
+        check(sim.restore_callbacks == 1, "GNSS withdrawal failure still restores the fixture");
+
         reset();
         UdpConfig invalid = configuration(true, false);
         invalid.ipv4_target = nullptr;
         check(execute(UdpTest::Announce, invalid, evidence) == Result::CouldNotRun,
               "missing target is rejected before use");
         reset();
+        invalid = configuration(true, false);
+        invalid.holdover_seconds = 3601;
+        check(execute(UdpTest::PpsRecovery, invalid, evidence) == Result::CouldNotRun &&
+                  sim.fault_callbacks == 0,
+              "invalid PPS holdover is rejected before operating the fixture");
+        reset();
         check(execute(UdpTest::Simultaneous, configuration(true, false), evidence) == Result::CouldNotRun,
               "simultaneous test requires both families");
+    }
+
+    void hardware_timestamp_dispatch()
+    {
+        std::string evidence;
+        for (const Result expected : {Result::Pass, Result::Fail, Result::CouldNotRun})
+        {
+            reset();
+            sim.hardware_result = expected;
+            check(execute(UdpTest::HardwareTimestamps, configuration(false, true), evidence) == expected,
+                  "the hardware-timestamp result is reported unchanged after a healthy baseline");
+            check(sim.hardware_calls == 1 && sim.hardware_requests_before != 0 && sim.hardware_families == 1,
+                  "the hardware exchange runs once, after a socket Delay_Req baseline, for the configured family");
+            check(evidence.find("EMAC") != std::string::npos && evidence.find("Fake hardware") != std::string::npos,
+                  "evidence explains that the EMAC replaces the socket timestamps");
+        }
+
+        reset();
+        check(execute(UdpTest::HardwareTimestamps, configuration(true, true), evidence) == Result::Pass &&
+                  sim.hardware_families == 2,
+              "both configured families are passed to the hardware exchange");
+
+        reset();
+        sim.ignore_valid_from = 1;
+        check(execute(UdpTest::HardwareTimestamps, configuration(true, false), evidence) == Result::CouldNotRun &&
+                  sim.hardware_calls == 0,
+              "an unhealthy baseline is inconclusive and skips the hardware exchange");
+        check(evidence.find("healthy baseline") != std::string::npos, "the missing baseline is explained");
+
+        for (int field = 0; field < 2; ++field)
+        {
+            reset();
+            UdpConfig invalid = configuration(true, false);
+            (field == 0 ? invalid.hardware_max_delay_ns : invalid.hardware_max_spread_ns) = 0;
+            check(execute(UdpTest::HardwareTimestamps, invalid, evidence) == Result::CouldNotRun && sim.hardware_calls == 0,
+                  "hardware-timestamp limits must be configured");
+        }
+    }
+
+    bool ntp_sample(bool ipv6, uint64_t *utc, int64_t *midpoint, uint32_t *uncertainty, void *)
+    {
+        ++sim.ntp_calls;
+        sim.last_ntp6 = ipv6;
+        *midpoint = sim.now;
+        *utc = (static_cast<uint64_t>(1700000000ULL + 2208988800ULL + sim.now / 1000000) << 32) |
+               (static_cast<uint64_t>(sim.now % 1000000) << 32) / 1000000;
+        *uncertainty = 1000;
+        return true;
+    }
+
+    void time_comparisons()
+    {
+        std::string evidence;
+        for (bool ipv6 : {false, true})
+            for (bool cross : {false, true})
+            {
+                reset();
+                sim.qualified_times = true;
+                UdpConfig config = configuration(!ipv6, ipv6);
+                config.ntp_sample = ntp_sample;
+                const UdpTest test = cross ? UdpTest::CrossTimeConsistency : UdpTest::TimeConsistency;
+                check(execute(test, config, evidence) == Result::Pass && sim.ntp_calls == 3 &&
+                          sim.last_ntp6 == (ipv6 != cross), "same/opposite family monotonic time comparison passes");
+                check(sim.start_callbacks == 0 && sim.end_callbacks == 0,
+                      "time comparisons never start the NTP load callback");
+                reset();
+                sim.qualified_times = true;
+                sim.time_error_us = 150000;
+                check(execute(test, config, evidence) == Result::Fail,
+                      "150 ms UTC/PTP disagreement fails despite healthy E2E controls");
+            }
+        reset();
+        check(execute(UdpTest::TimeConsistency, configuration(true, false), evidence) == Result::CouldNotRun,
+              "missing NTP callback is inconclusive, never a placeholder pass");
+        reset();
+        UdpConfig zero = configuration(true, false);
+        check(execute(UdpTest::ExtendedGnssLoss, zero, evidence) == Result::CouldNotRun &&
+                  evidence.find("Raw EMAC unavailable") != std::string::npos,
+              "zero holdover reaches extended test execution rather than being rejected by configuration");
+        zero.holdover_seconds = 3601;
+        check(execute(UdpTest::ExtendedGnssLoss, zero, evidence) == Result::CouldNotRun &&
+                  evidence.find("0..3600") != std::string::npos,
+              "out-of-range holdover is still rejected");
     }
 }
 
@@ -818,8 +996,10 @@ int main()
         target_validation();
         response_deadline();
         interruptions_and_recovery();
+        hardware_timestamp_dispatch();
+        time_comparisons();
         WSACleanup();
-        std::printf("PASS: PTP L3 UDP runtime: 5 groups, %d assertions, 0 failures\n", assertions);
+        std::printf("PASS: PTP L3 UDP runtime: 7 groups, %d assertions, 0 failures\n", assertions);
         return 0;
     }
     catch (const std::exception &error)

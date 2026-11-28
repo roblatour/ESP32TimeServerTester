@@ -17,23 +17,26 @@ function Extract-One([string]$source, [string]$pattern) {
     return $result[0].Value
 }
 $constants = @(
+    Extract-One $main '(?m)^    constexpr uint32_t DefaultNtpHoldoverSeconds = \d+;'
+    Extract-One $main '(?m)^    constexpr uint32_t DefaultPtpHoldoverSeconds = \d+;'
     Extract-One $main '(?m)^    constexpr size_t TargetNameSize = \d+;'
     Extract-One $main '(?m)^    constexpr size_t MaxTargetHistory = \d+;'
     Extract-One $main '(?m)^    constexpr size_t TargetOptionsBufferSize = \d+;'
     Extract-One $main '(?m)^    constexpr size_t PageBufferSize = \d+;'
     Extract-One $main '(?m)^    constexpr size_t ReportBufferSize = \d+;'
-    Extract-One $main '(?m)^    constexpr char PtpWarning\[\] = ".*";'
     Extract-One $settings '(?m)^static constexpr uint16_t DefaultNtpPort = \d+;'
     Extract-One $settings '(?m)^static constexpr uint8_t DefaultPtpDomain = \d+;'
     Extract-One $settings '(?m)^static constexpr uint8_t DefaultPtpUdpDomain = \d+;'
     Extract-One $settings '(?m)^static constexpr uint32_t DefaultPtpUdpWithdrawalMs = \d+;'
     Extract-One $settings '(?m)^constexpr int number_of_NTP_requests_in_a_mini_stress_test = \d+;'
+    Extract-One $settings '(?m)^static constexpr bool AutomateAssistedTesting = (?:true|false);'
+    Extract-One $settings '(?m)^static constexpr bool ShowRelayCheckButtons = (?:true|false);'
 )
 $types = Extract-One $main '(?ms)^    struct symmetric_key_t\r?\n.*?(?=^    const char \*disabled_ptp_setting)'
 $helperPatterns = @(
-    '(?ms)^    const char \*firmware_mode_text\([^\r\n]*\)\r?\n    \{.*?^    \}',
-    '(?ms)^    const char \*firmware_mode_label\([^\r\n]*\)\r?\n    \{.*?^    \}',
-    '(?ms)^    bool parse_firmware_mode\([^\r\n]*\)\r?\n    \{.*?^    \}',
+    '(?ms)^    const char \*timeserver_mode_text\([^\r\n]*\)\r?\n    \{.*?^    \}',
+    '(?ms)^    const char \*timeserver_mode_label\([^\r\n]*\)\r?\n    \{.*?^    \}',
+    '(?ms)^    bool parse_timeserver_mode\([^\r\n]*\)\r?\n    \{.*?^    \}',
     '(?ms)^    bool valid_key_value\([^\r\n]*\)\r?\n    \{.*?^    \}',
     '(?ms)^    bool valid_target_name\([^\r\n]*\)\r?\n    \{.*?^    \}',
     '(?ms)^    int compare_targets\([^\r\n]*\)\r?\n    \{.*?^    \}',
@@ -48,9 +51,9 @@ $helperPatterns = @(
     '(?ms)^    void format_optional_u16\([^\r\n]*\)\r?\n    \{.*?^    \}'
 )
 $helpers = foreach ($pattern in $helperPatterns) { Extract-One $main $pattern }
-$option = Extract-One $main '(?ms)^            const int written = std::snprintf\(target_options\.get\(\).*?^\s+firmware_mode_text\(entry\.firmware_mode\), escaped_target\);'
-$page = Extract-One $main '(?ms)^        const int length = std::snprintf\(page\.get\(\), PageBufferSize,\r?\n\s*R"HTML\(.*?^\s*static_cast<unsigned long>\(DefaultPtpUdpWithdrawalMs\)\);'
-$report = Extract-One $main '(?ms)^        size_t cursor = std::snprintf\(report\.get\(\), ReportBufferSize,.*?^\s*number_of_NTP_requests_in_a_mini_stress_test\);'
+$option = Extract-One $main '(?ms)^            const int written = std::snprintf\(target_options\.get\(\).*?^\s+timeserver_mode_text\(entry\.timeserver_mode\), escaped_target\);'
+$page = Extract-One $main '(?ms)^        const int length = std::snprintf\(page\.get\(\), PageBufferSize,\r?\n\s*R"HTML\(.*?^\s*static_cast<unsigned long>\(DefaultPtpUdpWithdrawalMs\), static_cast<unsigned long>\(DefaultPtpHoldoverSeconds\)\);'
+$report = Extract-One $main '(?ms)^        size_t cursor = std::snprintf\(report\.get\(\), ReportBufferSize,.*?;(?=\r?\n        for \(size_t index : TestOrder\))'
 New-Item -ItemType Directory -Path $build | Out-Null
 try {
     Set-Content -LiteralPath (Join-Path $build 'constants.inc') -Value ($constants -join "`n") -Encoding ascii

@@ -1,4 +1,4 @@
-// ESP32TimeServerTester v2
+// ESP32TimeServerTester v2.1
 // Copyright Rob Latour, 2026
 // License: MIT
 // Website: https://github.com/roblatour/ESP32TimeServerTester
@@ -28,6 +28,7 @@
 #include "esp_eth_mac_esp.h"
 #include "esp_eth_phy.h"
 #include "esp_event.h"
+#include "esp_heap_caps.h"
 #include "esp_http_server.h"
 #include "esp_log.h"
 #include "esp_mac.h"
@@ -36,6 +37,7 @@
 #include "esp_system.h"
 #include "esp_timer.h"
 #include "led_strip.h"
+#include "driver/gpio.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
@@ -50,6 +52,8 @@
 #include "app_metadata.h"
 #include "custom/native_ote.h"
 #include "ntp_load_schedule.h"
+#include "ntp_protocol_checks.h"
+#include "gnss_loss_checks.h"
 #include "ptp_tester.h"
 
 extern const uint8_t favicon_ico_start[] asm("_binary_favicon_ico_start");
@@ -62,21 +66,51 @@ namespace
     constexpr char PhysicalLedsNvsKey[] = "leds_on";
     constexpr size_t TargetNameSize = 41;
     constexpr size_t MaxTargetHistory = 20;
-    constexpr char TargetHistoryNvsKey[] = "profiles_v5";
-    constexpr size_t TargetOptionsBufferSize = 19000;
-    constexpr size_t NtpTestCount = 20;
+    constexpr char TargetHistoryNvsKey[] = "profiles_v7";
+    constexpr uint32_t DefaultNtpHoldoverSeconds = 180;
+    constexpr uint32_t DefaultPtpHoldoverSeconds = 180;
+    constexpr size_t TargetOptionsBufferSize = 22000;
+    constexpr size_t NtpTestCount = 30;
     constexpr size_t PtpL2TestCount = static_cast<size_t>(ptp_tester::Test::Count);
-    constexpr size_t PtpUdpTestCount = 24;
+    constexpr size_t PtpUdpTestCount = 38;
     constexpr size_t TestCount = NtpTestCount + PtpL2TestCount + PtpUdpTestCount;
     constexpr size_t PageBufferSize = 56000;
     constexpr size_t StatusResponseBufferSize = 4096;
     constexpr size_t ReportBufferSize = 16384;
     constexpr size_t ResultDetailSize = 32768;
     constexpr size_t PtpOutputSize = 28672;
-    constexpr char PtpWarning[] = "PTP L2 is a restricted two-step E2E observer with legacy/ranked foreign-master policy testing and optional HMAC-SHA256-128 authentication. PTP L3 UDP tests unsigned IPv4 and link-local IPv6 multicast E2E service; the UDP socket API does not provide hardware timestamps, so those tests do not measure clock offset, path delay or synchronization accuracy. Neither transport is a follower servo or a full BMCA/profile conformance suite. PTP L2 and NTP keys are independent; PTP L3 UDP does not use a key. Use only an authorized isolated test link with no unrelated PTP master. The tester PHC is not disciplined. L2 measurements require hardware Sync RX and Delay_Req TX timestamps. Accuracy requires a hardware-timestamped client with a running servo, packet capture and independent PPS/phase measurement. Source metadata is not runtime attestation. Incomplete or interrupted scenarios cannot pass.";
+    constexpr char PtpWarning[] = "PTP L2 is a restricted two-step E2E observer with legacy/ranked foreign-master policy testing and optional HMAC-SHA256-128 authentication. PTP L3 UDP tests unsigned IPv4 and link-local IPv6 multicast E2E service; the UDP socket API does not provide hardware timestamps, so the socket-based tests do not measure clock offset, path delay or synchronization accuracy. The L3 UDP hardware-timestamping test instead uses the tester EMAC's IEEE 1588 unit to check master/follower timestamp consistency; it is not an accuracy measurement. Neither transport is a follower servo or a full BMCA/profile conformance suite. PTP L2 and NTP keys are independent; PTP L3 UDP does not use a key. Use only an authorized isolated test link with no unrelated PTP master. The tester PHC is not disciplined. L2 measurements require hardware Sync RX and Delay_Req TX timestamps. Accuracy requires a hardware-timestamped client with a running servo, packet capture and independent PPS/phase measurement. Source metadata is not runtime attestation. Incomplete or interrupted scenarios cannot pass.";
     constexpr uint64_t NtpEpochOffset = 2208988800ULL;
     constexpr size_t NtpPacketSize = 48;
     constexpr size_t NtpAuthTrailerSize = 24;
+    bool s_assisted_relays_ready = false;
+
+    void init_assisted_relays()
+    {
+        if constexpr (AutomateAssistedTesting)
+        {
+            constexpr int pins[] = {GnssRelayGpio, PpsRelayGpio, ServerLinkRelayGpio, DutPowerRelayGpio};
+            gpio_config_t config{};
+            config.mode = GPIO_MODE_OUTPUT;
+            for (const int pin : pins)
+            {
+                const auto gpio = static_cast<gpio_num_t>(pin);
+                if (gpio_set_level(gpio, 0) != ESP_OK)
+                {
+                    ESP_LOGE(Tag, "Unable to initialize assisted relay GPIO%d", pin);
+                    return;
+                }
+                config.pin_bit_mask |= 1ULL << pin;
+            }
+            const esp_err_t error = gpio_config(&config);
+            if (error != ESP_OK)
+            {
+                ESP_LOGE(Tag, "Unable to configure assisted relay GPIOs: %s", esp_err_to_name(error));
+                return;
+            }
+            s_assisted_relays_ready = true;
+        }
+    }
 
     enum class TestStatus : uint8_t
     {
@@ -93,6 +127,7 @@ namespace
 
     struct TestDefinition
     {
+        unsigned number;
         const char *name;
         const char *description;
         int family;
@@ -109,6 +144,11 @@ namespace
             MissingAuth,
             TruncatedMac,
             MiniStress,
+            NtpState,
+            NtpMalformed,
+            NtpQueryRestriction,
+            NtpEchoSize,
+            NtpExtendedGnssLoss,
             PtpAnnounce,
             PtpSync,
             PtpDelay,
@@ -149,16 +189,99 @@ namespace
             PtpStandbyExpiryUnqualified,
             PtpSelectionNtpHoldover,
             PtpSelectionNtpPolicyLoad,
+            PtpHardwareTimestamps,
+            PtpDomainIsolation,
+            PtpMessageIntervals,
+            PtpUnsupportedMessages,
+            PtpExtendedGnssLoss,
+            PtpIpv4NtpTimeConsistency,
+            PtpIpv6NtpTimeConsistency,
             PtpUdp
         } kind;
         ptp_tester::UdpTest udp_test = ptp_tester::UdpTest::Announce;
     };
 
+    int assisted_relay_gpio(const TestDefinition &test)
+    {
+        switch (test.kind)
+        {
+        case TestDefinition::Kind::NtpExtendedGnssLoss:
+        case TestDefinition::Kind::PtpExtendedGnssLoss:
+        case TestDefinition::Kind::PtpGnssRecovery:
+        case TestDefinition::Kind::PtpStandbyRecovery:
+        case TestDefinition::Kind::PtpStandbyExpiryUnqualified:
+        case TestDefinition::Kind::PtpSelectionNtpHoldover:
+            return GnssRelayGpio;
+        case TestDefinition::Kind::PtpPpsRecovery:
+        case TestDefinition::Kind::PtpStandbyPpsRecovery:
+            return PpsRelayGpio;
+        case TestDefinition::Kind::PtpLinkRecovery:
+        case TestDefinition::Kind::PtpStandbyLinkRecovery:
+            return ServerLinkRelayGpio;
+        case TestDefinition::Kind::PtpRestartRecovery:
+        case TestDefinition::Kind::PtpStandbyRestartRecovery:
+            return DutPowerRelayGpio;
+        case TestDefinition::Kind::PtpUdp:
+            switch (test.udp_test)
+            {
+            case ptp_tester::UdpTest::ExtendedGnssLoss:
+            case ptp_tester::UdpTest::GnssRecovery:
+                return GnssRelayGpio;
+            case ptp_tester::UdpTest::Membership:
+                return ServerLinkRelayGpio;
+            case ptp_tester::UdpTest::PpsRecovery:
+                return PpsRelayGpio;
+            case ptp_tester::UdpTest::LinkRecovery:
+                return ServerLinkRelayGpio;
+            case ptp_tester::UdpTest::RestartRecovery:
+                return DutPowerRelayGpio;
+            default:
+                return -1;
+            }
+        default:
+            return -1;
+        }
+    }
+
+    constexpr bool uses_relay_automation(int relay_gpio)
+    {
+        return AutomateAssistedTesting && relay_gpio >= 0;
+    }
+
+    struct AssistedRelayGuard
+    {
+        int pin;
+        int secondary_pin = -1;
+
+        ~AssistedRelayGuard()
+        {
+            if (AutomateAssistedTesting && pin >= 0 && s_assisted_relays_ready &&
+                gpio_set_level(static_cast<gpio_num_t>(pin), 0) != ESP_OK)
+                ESP_LOGE(Tag, "Unable to restore assisted relay GPIO%d", pin);
+            if (AutomateAssistedTesting && secondary_pin >= 0 && s_assisted_relays_ready &&
+                gpio_set_level(static_cast<gpio_num_t>(secondary_pin), 0) != ESP_OK)
+                ESP_LOGE(Tag, "Unable to restore assisted relay GPIO%d", secondary_pin);
+        }
+    };
+
+    struct FreeDeleter
+    {
+        void operator()(void *pointer) const { std::free(pointer); }
+    };
+
+    // Large and long-lived buffers go to PSRAM when present so retained evidence and
+    // page generation do not exhaust the internal RAM needed by lwIP, tasks and Ethernet.
+    char *allocate_large_buffer(size_t size)
+    {
+        return static_cast<char *>(heap_caps_malloc_prefer(size, 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT,
+                                                           MALLOC_CAP_DEFAULT));
+    }
+
     struct TestResult
     {
         TestStatus status = TestStatus::NotRun;
         char timestamp[512] = "n/a";
-        std::unique_ptr<char[]> details;
+        std::unique_ptr<char[], FreeDeleter> details;
     };
 
     struct RunMetadata
@@ -166,7 +289,7 @@ namespace
         ptp_tester::FirmwareMode mode = ptp_tester::FirmwareMode::Unknown;
     };
 
-    const char *firmware_mode_text(ptp_tester::FirmwareMode mode)
+    const char *timeserver_mode_text(ptp_tester::FirmwareMode mode)
     {
         switch (mode)
         {
@@ -189,7 +312,7 @@ namespace
         }
     }
 
-    const char *firmware_mode_label(ptp_tester::FirmwareMode mode)
+    const char *timeserver_mode_label(ptp_tester::FirmwareMode mode)
     {
         switch (mode)
         {
@@ -212,14 +335,14 @@ namespace
         }
     }
 
-    bool parse_firmware_mode(const char *text, ptp_tester::FirmwareMode &mode)
+    bool parse_timeserver_mode(const char *text, ptp_tester::FirmwareMode &mode)
     {
         for (const auto candidate : {ptp_tester::FirmwareMode::Unknown, ptp_tester::FirmwareMode::NtpOnly,
                                      ptp_tester::FirmwareMode::PtpOnly, ptp_tester::FirmwareMode::Combined,
                                      ptp_tester::FirmwareMode::PtpL3Only, ptp_tester::FirmwareMode::NtpPtpL3,
                                      ptp_tester::FirmwareMode::PtpL2PtpL3, ptp_tester::FirmwareMode::NtpPtpL2PtpL3})
         {
-            if (std::strcmp(text, firmware_mode_text(candidate)) == 0)
+            if (std::strcmp(text, timeserver_mode_text(candidate)) == 0)
             {
                 mode = candidate;
                 return true;
@@ -263,7 +386,7 @@ namespace
                 ++reason;
             return reason;
         }
-        for (const char *marker : {"Incomplete evidence / missing operator action / cancellation:",
+        for (const char *marker : {"Incomplete evidence / missing ",
                                    "Interrupted observation:"})
             if (char *reason = std::strstr(details, marker))
                 return reason;
@@ -318,15 +441,26 @@ namespace
 
     struct TargetHistoryEntryV4 : TargetHistoryEntryV3
     {
-        ptp_tester::FirmwareMode firmware_mode = ptp_tester::FirmwareMode::Unknown;
+        ptp_tester::FirmwareMode timeserver_mode = ptp_tester::FirmwareMode::Unknown;
     };
 
-    struct TargetHistoryEntry : TargetHistoryEntryV4
+    struct TargetHistoryEntryV5 : TargetHistoryEntryV4
     {
         char ptp_udp_ipv4[INET_ADDRSTRLEN] = {};
         char ptp_udp_ipv6[INET6_ADDRSTRLEN] = {};
         uint8_t ptp_udp_domain = DefaultPtpUdpDomain;
         uint32_t ptp_udp_withdrawal_ms = DefaultPtpUdpWithdrawalMs;
+    };
+
+    struct TargetHistoryEntryV6 : TargetHistoryEntryV5
+    {
+        uint32_t ntp_holdover_seconds = DefaultNtpHoldoverSeconds;
+    };
+
+    struct TargetHistoryEntry : TargetHistoryEntryV6
+    {
+        uint32_t ptp_l2_holdover_seconds = DefaultPtpHoldoverSeconds;
+        uint32_t ptp_l3_udp_holdover_seconds = DefaultPtpHoldoverSeconds;
     };
 
     struct TargetHistoryStorageV1
@@ -339,6 +473,18 @@ namespace
     {
         uint8_t count = 0;
         std::array<TargetHistoryEntry, MaxTargetHistory> entries{};
+    };
+
+    struct TargetHistoryStorageV6
+    {
+        uint8_t count = 0;
+        std::array<TargetHistoryEntryV6, MaxTargetHistory> entries{};
+    };
+
+    struct TargetHistoryStorageV5
+    {
+        uint8_t count = 0;
+        std::array<TargetHistoryEntryV5, MaxTargetHistory> entries{};
     };
 
     struct TargetHistoryStorageV2
@@ -363,8 +509,17 @@ namespace
     {
         switch (test.kind)
         {
+        case TestDefinition::Kind::PtpDomainIsolation:
+            return !PtpNegativeTestsEnabled     ? "PtpNegativeTestsEnabled"
+                   : !PtpSuppressionTestEnabled ? "PtpSuppressionTestEnabled"
+                                                : nullptr;
+        case TestDefinition::Kind::NtpMalformed:
+        case TestDefinition::Kind::PtpUnsupportedMessages:
         case TestDefinition::Kind::PtpNegativeDelay:
             return PtpNegativeTestsEnabled ? nullptr : "PtpNegativeTestsEnabled";
+        case TestDefinition::Kind::NtpExtendedGnssLoss:
+        case TestDefinition::Kind::PtpExtendedGnssLoss:
+            return PtpAssistedTestsEnabled ? nullptr : "PtpAssistedTestsEnabled";
         case TestDefinition::Kind::PtpOptionalSignedRejection:
         case TestDefinition::Kind::PtpInvalidAuthenticationRefresh:
             return !PtpNegativeTestsEnabled     ? "PtpNegativeTestsEnabled"
@@ -417,9 +572,11 @@ namespace
                    : !PtpKeyRotationTestEnabled ? "PtpKeyRotationTestEnabled"
                                                 : nullptr;
         case TestDefinition::Kind::PtpUdp:
-            return test.udp_test == ptp_tester::UdpTest::NegativeDelay && !PtpNegativeTestsEnabled
+            return (test.udp_test == ptp_tester::UdpTest::NegativeDelay ||
+                    test.udp_test == ptp_tester::UdpTest::UnsupportedMessages) &&
+                           !PtpNegativeTestsEnabled
                        ? "PtpNegativeTestsEnabled"
-                   : ptp_tester::udp_involves_ntp(test.udp_test) && !PtpCombinedLoadEnabled
+                   : test.udp_test == ptp_tester::UdpTest::CombinedLoad && !PtpCombinedLoadEnabled
                        ? "PtpCombinedLoadEnabled"
                    : ptp_tester::udp_requires_operator(test.udp_test) && !PtpAssistedTestsEnabled
                        ? "PtpAssistedTestsEnabled"
@@ -428,135 +585,149 @@ namespace
             return nullptr;
         }
     }
+    /*
+
+    Tests are ordered as follows:
+        The ping IPv4 and ping IPv6 tests come first and second respectively
+        Tests that run without fixture phases come before tests with manual or relay phases
+        Tests involving NTP tests come before test involving PTP L2 Tests
+        Test involving PTP L2 test come before tests involving PTP L3 UDP tests
+        Within NTP tests involving IPv4 testing come before tests involving IPv6 tests
+        Within PTP L3 UPD tests IPv4 tests involving IPv4 testing come before tests involving IPv6 tests
+
+    */
 
     constexpr std::array<TestDefinition, TestCount> Tests = {{
-        {"IPv4 Ping target time server", "Ensure the DUT is reachable over an IPv4 connection.", AF_INET, true, TestDefinition::Kind::Ping},
-        {"IPv4 NTPv3 Standard", "Verify standard NTPv3 service over IPv4; under required NTP authentication, verify that unsigned NTPv3 is rejected using authenticated NTPv4 before/after controls.", AF_INET, true, TestDefinition::Kind::StandardV3},
-        {"IPv4 NTPv4 Standard", "Verify standard NTPv4 service over IPv4; under required NTP authentication, verify that unsigned NTPv4 is rejected using authenticated before/after controls.", AF_INET, true, TestDefinition::Kind::StandardV4},
-        {"IPv4 NTPv4 Interleaved", "Verify interleaved NTPv4 exchanges over IPv4, using authenticated requests and verified responses when NTP authentication is required.", AF_INET, true, TestDefinition::Kind::Interleaved},
-        {"IPv4 NTPv4 Symmetric-key standard", "Verify that the DUT accepts authenticated standard NTP version 4 requests over IPv4.", AF_INET, true, TestDefinition::Kind::Auth},
-        {"IPv4 NTPv4 Symmetric-key interleaved", "Verify that the DUT accepts authenticated interleaved NTP version 4 requests over IPv4.", AF_INET, true, TestDefinition::Kind::AuthInterleaved},
-        {"IPv4 NTPv4 Invalid symmetric-key", "Verify that the DUT rejects NTPv4 requests with invalid authentication over IPv4, with healthy before/after controls.", AF_INET, true, TestDefinition::Kind::InvalidAuth},
-        {"IPv4 NTPv4 Missing symmetric-key", "Verify that the DUT rejects an incomplete NTPv4 authentication trailer over IPv4, with healthy before/after controls.", AF_INET, true, TestDefinition::Kind::MissingAuth},
-        {"IPv4 NTPv4 Truncated MAC", "Verify that the DUT rejects NTPv4 requests with incomplete authentication data over IPv4, with healthy before/after controls.", AF_INET, true, TestDefinition::Kind::TruncatedMac},
-        {"IPv4 NTPv4 Standard mini saturated stress test", "Verify responsiveness during a short, saturated IPv4 NTP load, with authenticated requests and verified responses when required. (Runs only when mini stress tests are enabled for the target.)", AF_INET, true, TestDefinition::Kind::MiniStress},
-        {"IPv6 Ping target time server", "Ensure the DUT is reachable over an IPv6 connection.", AF_INET6, true, TestDefinition::Kind::Ping},
-        {"IPv6 NTPv3 Standard", "Verify standard NTPv3 service over IPv6; under required NTP authentication, verify that unsigned NTPv3 is rejected using authenticated NTPv4 before/after controls.", AF_INET6, true, TestDefinition::Kind::StandardV3},
-        {"IPv6 NTPv4 Standard", "Verify standard NTPv4 service over IPv6; under required NTP authentication, verify that unsigned NTPv4 is rejected using authenticated before/after controls.", AF_INET6, true, TestDefinition::Kind::StandardV4},
-        {"IPv6 NTPv4 Interleaved", "Verify interleaved NTPv4 exchanges over IPv6, using authenticated requests and verified responses when NTP authentication is required.", AF_INET6, true, TestDefinition::Kind::Interleaved},
-        {"IPv6 NTPv4 Symmetric-key standard", "Verify that the DUT accepts authenticated standard NTP version 4 requests over IPv6.", AF_INET6, true, TestDefinition::Kind::Auth},
-        {"IPv6 NTPv4 Symmetric-key interleaved", "Verify that the DUT accepts authenticated interleaved NTP version 4 requests over IPv6.", AF_INET6, true, TestDefinition::Kind::AuthInterleaved},
-        {"IPv6 NTPv4 Invalid symmetric-key", "Verify that the DUT rejects NTPv4 requests with invalid authentication over IPv6, with healthy before/after controls.", AF_INET6, true, TestDefinition::Kind::InvalidAuth},
-        {"IPv6 NTPv4 Missing symmetric-key", "Verify that the DUT rejects an incomplete NTPv4 authentication trailer over IPv6, with healthy before/after controls.", AF_INET6, true, TestDefinition::Kind::MissingAuth},
-        {"IPv6 NTPv4 Truncated MAC", "Verify that the DUT rejects NTPv4 requests with incomplete authentication data over IPv6, with healthy before/after controls.", AF_INET6, true, TestDefinition::Kind::TruncatedMac},
-        {"IPv6 NTPv4 Standard mini saturated stress test", "Verify responsiveness during a short, saturated IPv6 NTP load, with authenticated requests and verified responses when required. (Runs only when mini stress tests are enabled for the target.)", AF_INET6, true, TestDefinition::Kind::MiniStress},
-        {"PTP L2 Announce and master identity", "Verify that the DUT advertises valid PTP master and identity information.", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpAnnounce},
-        {"PTP L2 two-step Sync / Follow_Up", "Verify that the DUT sends valid two-step PTP synchronization exchanges.", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpSync},
-        {"PTP L2 E2E Delay_Req / Delay_Resp", "Verify that the DUT completes end-to-end PTP delay measurements.", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpDelay},
-        {"PTP L2 time properties and clock quality", "Verify that the DUT advertises valid time properties and clock-quality data.", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpProperties},
-        {"PTP L2 offset / path delay diagnostic", "Collect PTP offset and path-delay measurements for diagnostic review.", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpMeasurement},
-        {"PTP L2 sustained exchange integrity", "Verify that PTP message exchanges remain valid over an extended observation period.", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpSustained},
-        {"PTP L2 negative Delay_Req acceptance", "Verify that the DUT handles invalid PTP Delay_Req fields safely. Note: signed-DUT coverage includes authenticated PTP-field mutations, but excludes version, TLV and Ethernet-framing cases. (Requires negative-test opt-in.)", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpNegativeDelay},
-        {"PTP L2 foreign-master policy and recovery", "Verify that the DUT applies its foreign-master policy and recovers when the candidate is withdrawn. (Requires foreign-master test opt-in.)", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpForeignAnnounce},
-        {"PTP L2-only IP-independent operation", "Verify that PTP L2 continues to operate without IP services. (Requires PTP L2 only firmware.)", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpOnly},
-        {"PTP L2 GNSS loss and recovery (assisted)", "Verify that the DUT responds correctly when its GNSS reference is lost and restored. (Requires operator assistance.)", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpGnssRecovery},
-        {"PTP L2 PPS loss and recovery (assisted)", "Verify that the DUT responds correctly when its PPS reference is lost and restored. (Requires operator assistance.)", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpPpsRecovery},
-        {"PTP L2 server link loss and recovery (assisted)", "Verify that the DUT recovers correctly after its server link is interrupted and restored. (Requires operator assistance.)", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpLinkRecovery},
-        {"PTP L2 restart / OTA recovery (assisted)", "Verify that the DUT resumes correct PTP service after a restart or firmware update. (Requires operator assistance.)", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpRestartRecovery},
-        {"PTP L2 bounded simultaneous IPv4 / IPv6 NTP load", "Verify that the DUT remains responsive while serving bounded IPv4, IPv6, and PTP L2 traffic together. (Requires NTP and PTP L2 firmware.)", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpCombinedLoad},
-        {"PTP L2 ranking precedence", "Verify that the DUT selects the preferred PTP master according to its ranking policy. (Requires foreign-master test opt-in.)", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpRankingPrecedence},
-        {"PTP L2 qualification and source isolation", "Verify that the DUT qualifies trusted PTP sources without accepting unrelated candidates. (Requires foreign-master test opt-in.)", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpSourceIsolation},
-        {"PTP L2 duplicate, reorder and rollover policy", "Verify foreign Announce duplicate, backward, half-range and sequence-rollover qualification and lifetime behavior under the DUT's selection policy. (Requires foreign-master test opt-in.)", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpSequencePolicy},
-        {"PTP L2 dataset changes and self-grandmaster reflection", "Verify that a changed grandmaster must requalify and self-grandmaster reflection cannot establish or retain standby. (Requires ranked selection and foreign-master test opt-in.)", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpDatasetChanges},
-        {"PTP L2 multiple better masters", "Verify continued standby across overlapping candidate lifetimes in both best/worse expiry orders, then bounded healthy recovery. (Requires ranked selection, at least two candidate slots and foreign-master test opt-in.)", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpMultipleMasters},
-        {"PTP L2 interval-sensitive expiry", "Verify negative and long foreign Announce lifetimes and unsupported-interval handling under the DUT's ranked or legacy policy. (Requires foreign-master test opt-in.)", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpIntervalExpiry},
-        {"PTP L2 service recovery while standing by (assisted)", "Verify that GNSS loss/restoration does not release standby while a better foreign master remains active, then verify healthy service after candidate expiry. (Requires ranked selection, foreign-master and assisted-test opt-ins, and operator assistance.)", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpStandbyRecovery},
-        {"PTP L2 signed service messages", "Verify that the DUT sends PTP service messages with valid authentication.", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpSignedMessages},
-        {"PTP L2 authenticated E2E exchange", "Verify that the DUT completes an authenticated end-to-end PTP delay exchange.", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpSignedExchange},
-        {"PTP L2 tampered and malformed authentication", "Verify that the DUT rejects PTP messages with tampered or malformed authentication.", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpInvalidAuthentication},
-        {"PTP L2 mixed versus required authentication", "Verify that the DUT enforces its configured PTP authentication policy.", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpAuthenticationPolicy},
-        {"PTP L2 authentication before selection", "Verify that the DUT authenticates PTP candidates before considering them for master selection.", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpAuthenticationBeforeSelection},
-        {"PTP L2 optional unsigned service", "Verify enabled, optional keyless PTP uses unsigned v2.0 Announce, Sync, Follow_Up and Delay_Resp with base lengths, legacy controls, valid UTC metadata and hardware-timestamped exchanges. (Not applicable to signed service.)", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpOptionalUnsignedService},
-        {"PTP L2 optional unsigned signed-input rejection", "Verify that signed-looking and tampered Delay_Req and better Announce packets cannot elicit responses or suppress healthy unsigned service. (Requires optional unsigned DUT, isolated link, negative-test and foreign-master opt-ins; no operator action.)", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpOptionalSignedRejection},
-        {"PTP L2 unsigned Announce authentication policy", "Verify that keyed mixed or required PTP authentication accepts or rejects unsigned better Announce messages with signed controls. (Requires isolated link and foreign-master opt-in.)", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpAnnounceAuthenticationPolicy},
-        {"PTP L2 invalid authentication cannot refresh standby", "Verify that invalid signed updates cannot extend a qualified foreign candidate's original lifetime. (Requires isolated link, negative-test and foreign-master opt-ins.)", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpInvalidAuthenticationRefresh},
-        {"PTP L2 bounded foreign-master capacity", "Exercise configured capacity, qualified-candidate protection and stronger unqualified replacement. Internal table occupancy requires server-side instrumentation. (Requires ranked selection and foreign-master opt-in.)", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpForeignCapacity},
-        {"PTP L2 standby with bounded IPv4 / IPv6 NTP load", "Verify NTP controls and bounded traffic while a qualified foreign master holds PTP in standby. (Requires NTP + PTP L2 firmware and load/foreign-master opt-ins.)", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpSelectionNtpLoad},
-        {"PTP L2 PPS recovery while standing by (assisted)", "Verify a refreshed better candidate preserves standby across controlled PPS loss and restoration.", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpStandbyPpsRecovery},
-        {"PTP L2 server link recovery while standing by (assisted)", "Verify standby across controlled server-link recovery while fresh candidates are transmitted during ranked startup listening.", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpStandbyLinkRecovery},
-        {"PTP L2 restart recovery while standing by (assisted)", "Verify standby across a controlled DUT restart while fresh candidates are transmitted during ranked startup listening.", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpStandbyRestartRecovery},
-        {"PTP L2 staged key rotation and revocation (assisted)", "Verify an isolated, explicitly rebuilt multi-key fixture across inbound-key acceptance, outgoing-key rotation and old-key revocation. Never use public fixture keys in production.", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpKeyRotation},
-        {"PTP L2 timestamp-referenced startup listening (assisted)", "Bound the worker-start time using an independently instrumented qualified DUT, continuously observe startup listening, and classify ambiguous timing as inconclusive.", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpStartupListening},
-        {"PTP L2 candidate expiry while timing is unqualified (assisted)", "While a qualified foreign master holds standby, independently confirm GNSS qualification loss without a generation reset, let the candidate expire, then verify immediate bounded recovery after requalification.", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpStandbyExpiryUnqualified},
-        {"PTP L2 standby with NTP holdover under load (assisted)", "With a qualified foreign master holding PTP in standby, independently confirm GNSS loss and legitimate NTP holdover, then verify bounded IPv4/IPv6 NTP load before restoring the DUT.", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpSelectionNtpHoldover},
-        {"PTP L2 standby with NTP key-policy probes under load", "While a qualified foreign master holds PTP in standby, test invalid NTP authentication under bounded IPv4/IPv6 load, plus unsigned rejection when NTP authentication is required. Requires the separate target NTP key.", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpSelectionNtpPolicyLoad},
-        {"PTP L3 UDP IPv4 Announce and master identity", "Verify the selected IPv4 multicast master advertises a valid PTP Announce and clock identity.", AF_INET, PtpTestsEnabled, TestDefinition::Kind::PtpUdp, ptp_tester::UdpTest::Announce},
-        {"PTP L3 UDP IPv6 Announce and master identity", "Verify the selected IPv6 multicast master advertises a valid PTP Announce and clock identity.", AF_INET6, PtpTestsEnabled, TestDefinition::Kind::PtpUdp, ptp_tester::UdpTest::Announce},
-        {"PTP L3 UDP IPv4 two-step Sync / Follow_Up", "Match an IPv4 multicast two-step Sync and Follow_Up from the selected master.", AF_INET, PtpTestsEnabled, TestDefinition::Kind::PtpUdp, ptp_tester::UdpTest::SyncFollowUp},
-        {"PTP L3 UDP IPv6 two-step Sync / Follow_Up", "Match an IPv6 multicast two-step Sync and Follow_Up from the selected master.", AF_INET6, PtpTestsEnabled, TestDefinition::Kind::PtpUdp, ptp_tester::UdpTest::SyncFollowUp},
-        {"PTP L3 UDP IPv4 E2E Delay_Req / Delay_Resp", "Send an IPv4 multicast Delay_Req and match the selected master's response to its requester and sequence.", AF_INET, PtpTestsEnabled, TestDefinition::Kind::PtpUdp, ptp_tester::UdpTest::DelayExchange},
-        {"PTP L3 UDP IPv6 E2E Delay_Req / Delay_Resp", "Send an IPv6 multicast Delay_Req and match the selected master's response to its requester and sequence.", AF_INET6, PtpTestsEnabled, TestDefinition::Kind::PtpUdp, ptp_tester::UdpTest::DelayExchange},
-        {"PTP L3 UDP IPv4 time properties and clock quality", "Validate and report the selected IPv4 master's advertised time properties and clock quality.", AF_INET, PtpTestsEnabled, TestDefinition::Kind::PtpUdp, ptp_tester::UdpTest::TimeProperties},
-        {"PTP L3 UDP IPv6 time properties and clock quality", "Validate and report the selected IPv6 master's advertised time properties and clock quality.", AF_INET6, PtpTestsEnabled, TestDefinition::Kind::PtpUdp, ptp_tester::UdpTest::TimeProperties},
-        {"PTP L3 UDP IPv4 sustained exchange integrity", "Observe a bounded IPv4 multicast stream and repeated matched E2E exchanges without claiming clock accuracy.", AF_INET, PtpTestsEnabled, TestDefinition::Kind::PtpUdp, ptp_tester::UdpTest::Sustained},
-        {"PTP L3 UDP IPv6 sustained exchange integrity", "Observe a bounded IPv6 multicast stream and repeated matched E2E exchanges without claiming clock accuracy.", AF_INET6, PtpTestsEnabled, TestDefinition::Kind::PtpUdp, ptp_tester::UdpTest::Sustained},
-        {"PTP L3 UDP IPv4 invalid Delay_Req rejection", "Test malformed or wrong-domain IPv4 requests with healthy before/after controls. Requires negative-test opt-in.", AF_INET, PtpTestsEnabled, TestDefinition::Kind::PtpUdp, ptp_tester::UdpTest::NegativeDelay},
-        {"PTP L3 UDP IPv6 invalid Delay_Req rejection", "Test malformed or wrong-domain IPv6 requests with healthy before/after controls. Requires negative-test opt-in.", AF_INET6, PtpTestsEnabled, TestDefinition::Kind::PtpUdp, ptp_tester::UdpTest::NegativeDelay},
-        {"PTP L3 UDP simultaneous IPv4 / IPv6 service", "Observe both multicast transports concurrently and verify independent complete exchanges and a common grandmaster.", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpUdp, ptp_tester::UdpTest::Simultaneous},
-        {"PTP L3 UDP IPv4 with bounded NTP load", "Verify IPv4 PTP multicast exchanges during bounded IPv4 NTP traffic.", AF_INET, PtpTestsEnabled, TestDefinition::Kind::PtpUdp, ptp_tester::UdpTest::CombinedLoad},
-        {"PTP L3 UDP IPv6 with bounded NTP load", "Verify IPv6 PTP multicast exchanges during bounded IPv6 NTP traffic.", AF_INET6, PtpTestsEnabled, TestDefinition::Kind::PtpUdp, ptp_tester::UdpTest::CombinedLoad},
-        {"PTP L3 UDP simultaneous IPv4 / IPv6 with bounded NTP load", "Verify both PTP multicast transports concurrently during bounded IPv4 and IPv6 NTP traffic.", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpUdp, ptp_tester::UdpTest::CombinedLoad},
-        {"PTP L3 UDP IPv4 GNSS loss and recovery (assisted)", "Verify IPv4 service withdrawal and recovery during a controlled GNSS interruption.", AF_INET, PtpTestsEnabled, TestDefinition::Kind::PtpUdp, ptp_tester::UdpTest::GnssRecovery},
-        {"PTP L3 UDP IPv6 GNSS loss and recovery (assisted)", "Verify IPv6 service withdrawal and recovery during a controlled GNSS interruption.", AF_INET6, PtpTestsEnabled, TestDefinition::Kind::PtpUdp, ptp_tester::UdpTest::GnssRecovery},
-        {"PTP L3 UDP IPv4 PPS loss and recovery (assisted)", "Verify IPv4 service withdrawal and recovery during a controlled PPS interruption.", AF_INET, PtpTestsEnabled, TestDefinition::Kind::PtpUdp, ptp_tester::UdpTest::PpsRecovery},
-        {"PTP L3 UDP IPv6 PPS loss and recovery (assisted)", "Verify IPv6 service withdrawal and recovery during a controlled PPS interruption.", AF_INET6, PtpTestsEnabled, TestDefinition::Kind::PtpUdp, ptp_tester::UdpTest::PpsRecovery},
-        {"PTP L3 UDP IPv4 server link recovery (assisted)", "Verify IPv4 service withdrawal and recovery when the server-side Ethernet link is interrupted.", AF_INET, PtpTestsEnabled, TestDefinition::Kind::PtpUdp, ptp_tester::UdpTest::LinkRecovery},
-        {"PTP L3 UDP IPv6 server link recovery (assisted)", "Verify IPv6 service withdrawal and recovery when the server-side Ethernet link is interrupted.", AF_INET6, PtpTestsEnabled, TestDefinition::Kind::PtpUdp, ptp_tester::UdpTest::LinkRecovery},
-        {"PTP L3 UDP IPv4 restart recovery (assisted)", "Verify IPv4 service withdrawal and recovery across a controlled DUT restart.", AF_INET, PtpTestsEnabled, TestDefinition::Kind::PtpUdp, ptp_tester::UdpTest::RestartRecovery},
-        {"PTP L3 UDP IPv6 restart recovery (assisted)", "Verify IPv6 service withdrawal and recovery across a controlled DUT restart.", AF_INET6, PtpTestsEnabled, TestDefinition::Kind::PtpUdp, ptp_tester::UdpTest::RestartRecovery},
+        {1, "IPv4 ping", "Ensure the DUT is reachable over an IPv4 connection.", AF_INET, true, TestDefinition::Kind::Ping},
+        {2, "IPv6 ping", "Ensure the DUT is reachable over an IPv6 connection.", AF_INET6, true, TestDefinition::Kind::Ping},
+        {3, "IPv4 NTPv3 Standard", "Verify standard NTPv3 service over IPv4; under required NTP authentication, verify that unsigned NTPv3 is rejected using authenticated NTPv4 before/after controls.", AF_INET, true, TestDefinition::Kind::StandardV3},
+        {4, "IPv4 NTPv4 Standard", "Verify standard NTPv4 service over IPv4; under required NTP authentication, verify that unsigned NTPv4 is rejected using authenticated before/after controls.", AF_INET, true, TestDefinition::Kind::StandardV4},
+        {5, "IPv4 NTPv4 Interleaved", "Verify interleaved NTPv4 exchanges over IPv4, using authenticated requests and verified responses when NTP authentication is required.", AF_INET, true, TestDefinition::Kind::Interleaved},
+        {6, "IPv4 NTPv4 Symmetric-key standard", "Verify that the DUT accepts authenticated standard NTP version 4 requests over IPv4.", AF_INET, true, TestDefinition::Kind::Auth},
+        {7, "IPv4 NTPv4 Symmetric-key interleaved", "Verify that the DUT accepts authenticated interleaved NTP version 4 requests over IPv4.", AF_INET, true, TestDefinition::Kind::AuthInterleaved},
+        {8, "IPv4 NTPv4 Invalid symmetric-key", "Verify that the DUT rejects NTPv4 requests with invalid authentication over IPv4, with healthy before/after controls.", AF_INET, true, TestDefinition::Kind::InvalidAuth},
+        {9, "IPv4 NTPv4 Missing symmetric-key", "Verify that the DUT rejects an incomplete NTPv4 authentication trailer over IPv4, with healthy before/after controls.", AF_INET, true, TestDefinition::Kind::MissingAuth},
+        {10, "IPv4 NTPv4 Truncated MAC", "Verify that the DUT rejects NTPv4 requests with incomplete authentication data over IPv4, with healthy before/after controls.", AF_INET, true, TestDefinition::Kind::TruncatedMac},
+        {11, "IPv4 NTPv4 Standard mini saturated stress test", "Verify responsiveness during a short, saturated IPv4 NTP load, with authenticated requests and verified responses when required. (Runs only when mini stress tests are enabled for the target.)", AF_INET, true, TestDefinition::Kind::MiniStress},
+        {12, "IPv4 NTP server state fields", "With GNSS locked, check LI=0, stratum=1, primary-clock reference ID, root delay/dispersion <=10 ms, precision -40..-1 and reference age <=120 s.", AF_INET, true, TestDefinition::Kind::NtpState},
+        {13, "IPv4 NTP malformed packet handling", "Exercise short/invalid lengths, versions, modes and zero transmit timestamp with bounded responses and healthy before/after controls. Requires negative-test opt-in.", AF_INET, true, TestDefinition::Kind::NtpMalformed},
+        {14, "IPv4 NTP control and private mode query restriction", "Reject mode 6/7 information queries or permit only header-only errors, with total response bytes no larger than the request and healthy controls.", AF_INET, true, TestDefinition::Kind::NtpQueryRestriction},
+        {15, "IPv4 NTP response field echo and size", "Check version, poll, origin timestamp, server mode and non-amplifying response size across NTPv3/v4 requests.", AF_INET, true, TestDefinition::Kind::NtpEchoSize},
+        {16, "IPv6 NTPv3 Standard", "Verify standard NTPv3 service over IPv6; under required NTP authentication, verify that unsigned NTPv3 is rejected using authenticated NTPv4 before/after controls.", AF_INET6, true, TestDefinition::Kind::StandardV3},
+        {17, "IPv6 NTPv4 Standard", "Verify standard NTPv4 service over IPv6; under required NTP authentication, verify that unsigned NTPv4 is rejected using authenticated before/after controls.", AF_INET6, true, TestDefinition::Kind::StandardV4},
+        {18, "IPv6 NTPv4 Interleaved", "Verify interleaved NTPv4 exchanges over IPv6, using authenticated requests and verified responses when NTP authentication is required.", AF_INET6, true, TestDefinition::Kind::Interleaved},
+        {19, "IPv6 NTPv4 Symmetric-key standard", "Verify that the DUT accepts authenticated standard NTP version 4 requests over IPv6.", AF_INET6, true, TestDefinition::Kind::Auth},
+        {20, "IPv6 NTPv4 Symmetric-key interleaved", "Verify that the DUT accepts authenticated interleaved NTP version 4 requests over IPv6.", AF_INET6, true, TestDefinition::Kind::AuthInterleaved},
+        {21, "IPv6 NTPv4 Invalid symmetric-key", "Verify that the DUT rejects NTPv4 requests with invalid authentication over IPv6, with healthy before/after controls.", AF_INET6, true, TestDefinition::Kind::InvalidAuth},
+        {22, "IPv6 NTPv4 Missing symmetric-key", "Verify that the DUT rejects an incomplete NTPv4 authentication trailer over IPv6, with healthy before/after controls.", AF_INET6, true, TestDefinition::Kind::MissingAuth},
+        {23, "IPv6 NTPv4 Truncated MAC", "Verify that the DUT rejects NTPv4 requests with incomplete authentication data over IPv6, with healthy before/after controls.", AF_INET6, true, TestDefinition::Kind::TruncatedMac},
+        {24, "IPv6 NTPv4 Standard mini saturated stress test", "Verify responsiveness during a short, saturated IPv6 NTP load, with authenticated requests and verified responses when required. (Runs only when mini stress tests are enabled for the target.)", AF_INET6, true, TestDefinition::Kind::MiniStress},
+        {25, "IPv6 NTP server state fields", "With GNSS locked, check LI=0, stratum=1, primary-clock reference ID, root delay/dispersion <=10 ms, precision -40..-1 and reference age <=120 s.", AF_INET6, true, TestDefinition::Kind::NtpState},
+        {26, "IPv6 NTP malformed packet handling", "Exercise short/invalid lengths, versions, modes and zero transmit timestamp with bounded responses and healthy before/after controls. Requires negative-test opt-in.", AF_INET6, true, TestDefinition::Kind::NtpMalformed},
+        {27, "IPv6 NTP control and private mode query restriction", "Reject mode 6/7 information queries or permit only header-only errors, with total response bytes no larger than the request and healthy controls.", AF_INET6, true, TestDefinition::Kind::NtpQueryRestriction},
+        {28, "IPv6 NTP response field echo and size", "Check version, poll, origin timestamp, server mode and non-amplifying response size across NTPv3/v4 requests.", AF_INET6, true, TestDefinition::Kind::NtpEchoSize},
+        {29, "PTP L2 bounded simultaneous IPv4 / IPv6 NTP load", "Verify that the DUT remains responsive while serving bounded IPv4, IPv6, and PTP L2 traffic together. (Requires NTP and PTP L2 firmware.)", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpCombinedLoad},
+        {30, "PTP L2 standby with bounded IPv4 / IPv6 NTP load", "Verify NTP controls and bounded traffic while a qualified foreign master holds PTP in standby. (Requires NTP + PTP L2 firmware and load/foreign-master opt-ins.)", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpSelectionNtpLoad},
+        {31, "PTP L2 standby with NTP key-policy probes under load", "While a qualified foreign master holds PTP in standby, test invalid NTP authentication under bounded IPv4/IPv6 load, plus unsigned rejection when NTP authentication is required. Requires the separate target NTP key.", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpSelectionNtpPolicyLoad},
+        {32, "PTP L2 and IPv4 NTP time consistency", "Compare contemporaneous PTP L2 TAI and IPv4 NTP UTC using currentUtcOffset; maximum difference including sampling uncertainty is 100 ms. (Requires NTP and PTP L2 firmware.)", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpIpv4NtpTimeConsistency},
+        {33, "PTP L2 and IPv6 NTP time consistency", "Compare contemporaneous PTP L2 TAI and IPv6 NTP UTC using currentUtcOffset; maximum difference including sampling uncertainty is 100 ms. (Requires NTP and PTP L2 firmware.)", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpIpv6NtpTimeConsistency},
+        {34, "PTP L2 Announce and master identity", "Verify that the DUT advertises valid PTP master and identity information.", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpAnnounce},
+        {35, "PTP L2 timestamping sanity check", "Check four L2 E2E exchanges with tester hardware RX/TX timestamps against the master's t1/t4: bounded path delay, monotonic Sync timestamps, and agreement with tester RX timing. The master's hardware/software timestamp source cannot be attested from the wire.", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpHardwareTimestamps},
+        {36, "PTP L2 two-step Sync / Follow_Up", "Verify that the DUT sends valid two-step PTP synchronization exchanges.", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpSync},
+        {37, "PTP L2 E2E Delay_Req / Delay_Resp", "Verify that the DUT completes end-to-end PTP delay measurements.", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpDelay},
+        {38, "PTP L2 time properties and clock quality", "Verify that the DUT advertises valid time properties and clock-quality data.", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpProperties},
+        {39, "PTP L2 offset / path delay diagnostic", "Collect PTP offset and path-delay measurements for diagnostic review.", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpMeasurement},
+        {40, "PTP L2 sustained exchange integrity", "Verify that PTP message exchanges remain valid over an extended observation period.", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpSustained},
+        {41, "PTP L2 negative Delay_Req acceptance", "Verify that the DUT handles invalid PTP Delay_Req fields safely. Note: signed-DUT coverage includes authenticated PTP-field mutations, but excludes version, TLV and Ethernet-framing cases. (Requires negative-test opt-in.)", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpNegativeDelay},
+        {42, "PTP L2 foreign-master policy and recovery", "Verify that the DUT applies its foreign-master policy and recovers when the candidate is withdrawn. (Requires foreign-master test opt-in.)", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpForeignAnnounce},
+        {43, "PTP L2-only IP-independent operation", "Verify that PTP L2 continues to operate without IP services. (Requires PTP L2 only firmware.)", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpOnly},
+        {44, "PTP L2 ranking precedence", "Verify that the DUT selects the preferred PTP master according to its ranking policy. (Requires foreign-master test opt-in.)", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpRankingPrecedence},
+        {45, "PTP L2 qualification and source isolation", "Verify that the DUT qualifies trusted PTP sources without accepting unrelated candidates. (Requires foreign-master test opt-in.)", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpSourceIsolation},
+        {46, "PTP L2 duplicate, reorder and rollover policy", "Verify foreign Announce duplicate, backward, half-range and sequence-rollover qualification and lifetime behavior under the DUT's selection policy. (Requires foreign-master test opt-in.)", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpSequencePolicy},
+        {47, "PTP L2 dataset changes and self-grandmaster reflection", "Verify that a changed grandmaster must requalify and self-grandmaster reflection cannot establish or retain standby. (Requires ranked selection and foreign-master test opt-in.)", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpDatasetChanges},
+        {48, "PTP L2 multiple better masters", "Verify continued standby across overlapping candidate lifetimes in both best/worse expiry orders, then bounded healthy recovery. (Requires ranked selection, at least two candidate slots and foreign-master test opt-in.)", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpMultipleMasters},
+        {49, "PTP L2 interval-sensitive expiry", "Verify negative and long foreign Announce lifetimes and unsupported-interval handling under the DUT's ranked or legacy policy. (Requires foreign-master test opt-in.)", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpIntervalExpiry},
+        {50, "PTP L2 signed service messages", "Verify that the DUT sends PTP service messages with valid authentication.", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpSignedMessages},
+        {51, "PTP L2 authenticated E2E exchange", "Verify that the DUT completes an authenticated end-to-end PTP delay exchange.", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpSignedExchange},
+        {52, "PTP L2 tampered and malformed authentication", "Verify that the DUT rejects PTP messages with tampered or malformed authentication.", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpInvalidAuthentication},
+        {53, "PTP L2 mixed versus required authentication", "Verify that the DUT enforces its configured PTP authentication policy.", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpAuthenticationPolicy},
+        {54, "PTP L2 authentication before selection", "Verify that the DUT authenticates PTP candidates before considering them for master selection.", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpAuthenticationBeforeSelection},
+        {55, "PTP L2 optional unsigned service", "Verify enabled, optional keyless PTP uses unsigned v2.0 Announce, Sync, Follow_Up and Delay_Resp with base lengths, legacy controls, valid UTC metadata and hardware-timestamped exchanges. (Not applicable to signed service.)", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpOptionalUnsignedService},
+        {56, "PTP L2 optional unsigned signed-input rejection", "Verify that signed-looking and tampered Delay_Req and better Announce packets cannot elicit responses or suppress healthy unsigned service. (Requires optional unsigned DUT, isolated link, negative-test and foreign-master opt-ins; no operator action.)", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpOptionalSignedRejection},
+        {57, "PTP L2 unsigned Announce authentication policy", "Verify that keyed mixed or required PTP authentication accepts or rejects unsigned better Announce messages with signed controls. (Requires isolated link and foreign-master opt-in.)", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpAnnounceAuthenticationPolicy},
+        {58, "PTP L2 invalid authentication cannot refresh standby", "Verify that invalid signed updates cannot extend a qualified foreign candidate's original lifetime. (Requires isolated link, negative-test and foreign-master opt-ins.)", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpInvalidAuthenticationRefresh},
+        {59, "PTP L2 bounded foreign-master capacity", "Exercise configured capacity, qualified-candidate protection and stronger unqualified replacement. Internal table occupancy requires server-side instrumentation. (Requires ranked selection and foreign-master opt-in.)", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpForeignCapacity},
+        {60, "PTP L2 domain isolation", "Send wrong-domain Announce, Sync and Delay_Req; verify no response or selection effect, with healthy in-domain controls. Requires negative-test opt-in.", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpDomainIsolation},
+        {61, "PTP L2 message interval conformance", "Measure Announce/Sync mean rate and jitter against advertised intervals and check Delay_Resp minimum Delay_Req interval.", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpMessageIntervals},
+        {62, "PTP L2 unsupported message handling", "Send Management, Signaling and Pdelay_Req with no unintended peer response or master-state change and healthy before/after controls.", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpUnsupportedMessages},
+        {63, "PTP L3 UDP IPv4 with bounded NTP load", "Verify IPv4 PTP multicast exchanges during bounded IPv4 NTP traffic.", AF_INET, PtpTestsEnabled, TestDefinition::Kind::PtpUdp, ptp_tester::UdpTest::CombinedLoad},
+        {64, "PTP L3 UDP IPv4 timestamping sanity check", "Compare tester EMAC hardware RX/TX timestamps over IPv4 against the master's t1/t4: bounded low-jitter path delay, monotonic Sync timestamps, and agreement with tester RX timing. The master's hardware/software timestamp source cannot be attested from the wire.", AF_INET, PtpTestsEnabled, TestDefinition::Kind::PtpUdp, ptp_tester::UdpTest::HardwareTimestamps},
+        {65, "PTP L3 UDP IPv4 Announce and master identity", "Verify the selected IPv4 multicast master advertises a valid PTP Announce and clock identity.", AF_INET, PtpTestsEnabled, TestDefinition::Kind::PtpUdp, ptp_tester::UdpTest::Announce},
+        {66, "PTP L3 UDP IPv4 two-step Sync / Follow_Up", "Match an IPv4 multicast two-step Sync and Follow_Up from the selected master.", AF_INET, PtpTestsEnabled, TestDefinition::Kind::PtpUdp, ptp_tester::UdpTest::SyncFollowUp},
+        {67, "PTP L3 UDP IPv4 E2E Delay_Req / Delay_Resp", "Send an IPv4 multicast Delay_Req and match the selected master's response to its requester and sequence.", AF_INET, PtpTestsEnabled, TestDefinition::Kind::PtpUdp, ptp_tester::UdpTest::DelayExchange},
+        {68, "PTP L3 UDP IPv4 time properties and clock quality", "Validate and report the selected IPv4 master's advertised time properties and clock quality.", AF_INET, PtpTestsEnabled, TestDefinition::Kind::PtpUdp, ptp_tester::UdpTest::TimeProperties},
+        {69, "PTP L3 UDP IPv4 sustained exchange integrity", "Observe a bounded IPv4 multicast stream and repeated matched E2E exchanges without claiming clock accuracy.", AF_INET, PtpTestsEnabled, TestDefinition::Kind::PtpUdp, ptp_tester::UdpTest::Sustained},
+        {70, "PTP L3 UDP IPv4 invalid Delay_Req rejection", "Test malformed or wrong-domain IPv4 requests with healthy before/after controls. Requires negative-test opt-in.", AF_INET, PtpTestsEnabled, TestDefinition::Kind::PtpUdp, ptp_tester::UdpTest::NegativeDelay},
+        {71, "IPv4 PTP L3 UDP port and header conformance", "Validate event/general UDP ports, multicast destination MAC, source-derived TTL/DSCP policy and UDP checksums using raw frames.", AF_INET, PtpTestsEnabled, TestDefinition::Kind::PtpUdp, ptp_tester::UdpTest::HeaderConformance},
+        {72, "IPv4 PTP L3 UDP and IPv4 NTP time consistency", "Compare contemporaneous PTP TAI and NTP UTC using currentUtcOffset; maximum difference including sampling uncertainty is 100 ms.", AF_INET, PtpTestsEnabled, TestDefinition::Kind::PtpUdp, ptp_tester::UdpTest::TimeConsistency},
+        {73, "IPv4 PTP L3 UDP and IPv6 NTP time consistency", "Compare IPv4 PTP TAI with IPv6 NTP UTC using currentUtcOffset; maximum difference including sampling uncertainty is 100 ms.", AF_INET, PtpTestsEnabled, TestDefinition::Kind::PtpUdp, ptp_tester::UdpTest::CrossTimeConsistency},
+        {74, "IPv4 PTP L3 UDP unsupported message handling", "Send Management, Signaling and Pdelay_Req with no unintended peer response or master-state change and healthy before/after controls.", AF_INET, PtpTestsEnabled, TestDefinition::Kind::PtpUdp, ptp_tester::UdpTest::UnsupportedMessages},
+        {75, "PTP L3 UDP IPv6 with bounded NTP load", "Verify IPv6 PTP multicast exchanges during bounded IPv6 NTP traffic.", AF_INET6, PtpTestsEnabled, TestDefinition::Kind::PtpUdp, ptp_tester::UdpTest::CombinedLoad},
+        {76, "PTP L3 UDP IPv6 timestamping sanity check", "Compare tester EMAC hardware RX/TX timestamps over IPv6 against the master's t1/t4: bounded low-jitter path delay, monotonic Sync timestamps, and agreement with tester RX timing. The master's hardware/software timestamp source cannot be attested from the wire.", AF_INET6, PtpTestsEnabled, TestDefinition::Kind::PtpUdp, ptp_tester::UdpTest::HardwareTimestamps},
+        {77, "PTP L3 UDP IPv6 Announce and master identity", "Verify the selected IPv6 multicast master advertises a valid PTP Announce and clock identity.", AF_INET6, PtpTestsEnabled, TestDefinition::Kind::PtpUdp, ptp_tester::UdpTest::Announce},
+        {78, "PTP L3 UDP IPv6 two-step Sync / Follow_Up", "Match an IPv6 multicast two-step Sync and Follow_Up from the selected master.", AF_INET6, PtpTestsEnabled, TestDefinition::Kind::PtpUdp, ptp_tester::UdpTest::SyncFollowUp},
+        {79, "PTP L3 UDP IPv6 E2E Delay_Req / Delay_Resp", "Send an IPv6 multicast Delay_Req and match the selected master's response to its requester and sequence.", AF_INET6, PtpTestsEnabled, TestDefinition::Kind::PtpUdp, ptp_tester::UdpTest::DelayExchange},
+        {80, "PTP L3 UDP IPv6 time properties and clock quality", "Validate and report the selected IPv6 master's advertised time properties and clock quality.", AF_INET6, PtpTestsEnabled, TestDefinition::Kind::PtpUdp, ptp_tester::UdpTest::TimeProperties},
+        {81, "PTP L3 UDP IPv6 sustained exchange integrity", "Observe a bounded IPv6 multicast stream and repeated matched E2E exchanges without claiming clock accuracy.", AF_INET6, PtpTestsEnabled, TestDefinition::Kind::PtpUdp, ptp_tester::UdpTest::Sustained},
+        {82, "PTP L3 UDP IPv6 invalid Delay_Req rejection", "Test malformed or wrong-domain IPv6 requests with healthy before/after controls. Requires negative-test opt-in.", AF_INET6, PtpTestsEnabled, TestDefinition::Kind::PtpUdp, ptp_tester::UdpTest::NegativeDelay},
+        {83, "PTP L3 UDP simultaneous IPv4 / IPv6 with bounded NTP load", "Verify both PTP multicast transports concurrently during bounded IPv4 and IPv6 NTP traffic.", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpUdp, ptp_tester::UdpTest::CombinedLoad},
+        {84, "PTP L3 UDP simultaneous IPv4 / IPv6 service", "Observe both multicast transports concurrently and verify independent complete exchanges and a common grandmaster.", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpUdp, ptp_tester::UdpTest::Simultaneous},
+        {85, "IPv6 PTP L3 UDP port and header conformance", "Validate event/general UDP ports, multicast destination MAC, source-derived hop-limit/DSCP policy and UDP checksums using raw frames.", AF_INET6, PtpTestsEnabled, TestDefinition::Kind::PtpUdp, ptp_tester::UdpTest::HeaderConformance},
+        {86, "IPv6 PTP L3 UDP and IPv6 NTP time consistency", "Compare contemporaneous PTP TAI and NTP UTC using currentUtcOffset; maximum difference including sampling uncertainty is 100 ms.", AF_INET6, PtpTestsEnabled, TestDefinition::Kind::PtpUdp, ptp_tester::UdpTest::TimeConsistency},
+        {87, "IPv6 PTP L3 UDP and IPv4 NTP time consistency", "Compare IPv6 PTP TAI with IPv4 NTP UTC using currentUtcOffset; maximum difference including sampling uncertainty is 100 ms.", AF_INET6, PtpTestsEnabled, TestDefinition::Kind::PtpUdp, ptp_tester::UdpTest::CrossTimeConsistency},
+        {88, "IPv6 PTP L3 UDP unsupported message handling", "Send Management, Signaling and Pdelay_Req with no unintended peer response or master-state change and healthy before/after controls.", AF_INET6, PtpTestsEnabled, TestDefinition::Kind::PtpUdp, ptp_tester::UdpTest::UnsupportedMessages},
+        {89, "IPv4 NTP extended indication of GNSS and PPS loss", "Disconnect GNSS UART and PPS; verify holdover dispersion and expiry to stratum 16, then restore normal stratum 1. Zero holdover means free run immediately after the 3.5-second PPS-loss timeout.", AF_INET, true, TestDefinition::Kind::NtpExtendedGnssLoss},
+        {90, "IPv6 NTP extended indication of GNSS and PPS loss", "Disconnect GNSS UART and PPS; verify holdover dispersion and expiry to stratum 16, then restore normal stratum 1. Zero holdover means free run immediately after the 3.5-second PPS-loss timeout.", AF_INET6, true, TestDefinition::Kind::NtpExtendedGnssLoss},
+        {91, "PTP L2 standby with NTP holdover under load", AutomateAssistedTesting ? "With a qualified foreign master holding PTP in standby, the tester disconnects GNSS UART and PPS, confirms NTP holdover from rising root dispersion at stratum 1, verifies bounded IPv4/IPv6 NTP load, then restores and confirms NTP requalification. Requires NTP holdover of at least 40 seconds." : "With a qualified foreign master holding PTP in standby, independently confirm GNSS loss and legitimate NTP holdover, then verify bounded IPv4/IPv6 NTP load before restoring the DUT.", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpSelectionNtpHoldover},
+        {92, "PTP L2 candidate expiry while timing is unqualified", AutomateAssistedTesting ? "While a qualified foreign master holds standby, the tester disconnects GNSS UART, keeps refreshing through the DUT withdrawal limit, lets the candidate expire silently, then restores GNSS and verifies bounded recovery. Also releases an earlier unresolved timing fixture." : "While a qualified foreign master holds standby, independently confirm GNSS qualification loss without a generation reset, let the candidate expire, then verify immediate bounded recovery after requalification.", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpStandbyExpiryUnqualified},
+        {93, "PTP L2 GNSS loss and recovery", AutomateAssistedTesting ? "Verify DUT recovery after the tester disconnects and restores GNSS UART data; PPS stays connected." : "Verify that the DUT responds correctly when its GNSS reference is lost and restored. (Requires operator assistance.)", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpGnssRecovery},
+        {94, "PTP L2 PPS loss and recovery", AutomateAssistedTesting ? "Verify DUT recovery after the tester disconnects and restores PPS; GNSS UART stays connected." : "Verify that the DUT responds correctly when its PPS reference is lost and restored. (Requires operator assistance.)", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpPpsRecovery},
+        {95, "PTP L2 server link loss and recovery", AutomateAssistedTesting ? "Verify DUT recovery after the tester disconnects and restores the server-side Ethernet path; the tester link stays connected." : "Verify that the DUT recovers correctly after its server link is interrupted and restored. (Requires operator assistance.)", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpLinkRecovery},
+        {96, AutomateAssistedTesting ? "PTP L2 power-cycle recovery" : "PTP L2 restart / OTA recovery", AutomateAssistedTesting ? "Verify PTP service recovery after the tester interrupts and restores carrier-fed DUT power; no OTA update is performed." : "Verify that the DUT resumes correct PTP service after a restart or firmware update. (Requires operator assistance.)", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpRestartRecovery},
+        {97, "PTP L2 PPS recovery while standing by", AutomateAssistedTesting ? "Verify standby across tester-controlled PPS loss and restoration while a better candidate remains active." : "Verify a refreshed better candidate preserves standby across controlled PPS loss and restoration.", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpStandbyPpsRecovery},
+        {98, "PTP L2 server link recovery while standing by", AutomateAssistedTesting ? "Verify standby across tester-controlled server-link loss and restoration while fresh candidates continue during ranked startup listening." : "Verify standby across controlled server-link recovery while fresh candidates are transmitted during ranked startup listening.", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpStandbyLinkRecovery},
+        {99, AutomateAssistedTesting ? "PTP L2 power-cycle recovery while standing by" : "PTP L2 restart recovery while standing by", AutomateAssistedTesting ? "Verify standby across a tester-controlled DUT power interruption and restoration while fresh candidates continue during ranked startup listening; no OTA update is performed." : "Verify standby across a controlled DUT restart while fresh candidates are transmitted during ranked startup listening.", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpStandbyRestartRecovery},
+        {100, "PTP L2 staged key rotation and revocation", "Verify an isolated, explicitly rebuilt multi-key fixture across inbound-key acceptance, outgoing-key rotation and old-key revocation. Never use public fixture keys in production.", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpKeyRotation},
+        {101, "PTP L2 timestamp-referenced startup listening", "Bound the worker-start time using an independently instrumented qualified DUT, continuously observe startup listening, and classify ambiguous timing as inconclusive.", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpStartupListening},
+        {102, "PTP L2 service recovery while standing by", AutomateAssistedTesting ? "Verify standby through tester-controlled GNSS UART loss/restoration and healthy service after candidate expiry. (Requires ranked selection, foreign-master and assisted-test opt-ins.)" : "Verify that GNSS loss/restoration does not release standby while a better foreign master remains active, then verify healthy service after candidate expiry. (Requires ranked selection, foreign-master and assisted-test opt-ins, and operator assistance.)", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpStandbyRecovery},
+        {103, "PTP L2 extended indication of GNSS and PPS loss", "Disconnect GNSS UART and PPS; verify service through holdover, withdrawal at expiry, then healthy recovery. Zero holdover means withdrawal after the 3.5-second PPS-loss timeout.", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpExtendedGnssLoss},
+        {104, "PTP L3 UDP IPv4 GNSS loss and recovery", AutomateAssistedTesting ? "Verify IPv4 service withdrawal and recovery after tester-controlled GNSS UART loss/restoration." : "Verify IPv4 service withdrawal and recovery during an operator-controlled GNSS interruption.", AF_INET, PtpTestsEnabled, TestDefinition::Kind::PtpUdp, ptp_tester::UdpTest::GnssRecovery},
+        {105, "PTP L3 UDP IPv4 PPS loss and recovery", "Disconnect PPS while GNSS UART remains connected; allow the configured PTP L3 UDP holdover, then verify IPv4 service withdrawal and recovery.", AF_INET, PtpTestsEnabled, TestDefinition::Kind::PtpUdp, ptp_tester::UdpTest::PpsRecovery},
+        {106, "PTP L3 UDP IPv4 server link recovery", AutomateAssistedTesting ? "Verify IPv4 service withdrawal and recovery after tester-controlled server-link loss/restoration." : "Verify IPv4 service withdrawal and recovery when the operator interrupts the server-side Ethernet link.", AF_INET, PtpTestsEnabled, TestDefinition::Kind::PtpUdp, ptp_tester::UdpTest::LinkRecovery},
+        {107, AutomateAssistedTesting ? "PTP L3 UDP IPv4 power-cycle recovery" : "PTP L3 UDP IPv4 restart recovery", AutomateAssistedTesting ? "Verify IPv4 service withdrawal and recovery after tester-controlled DUT power interruption/restoration; no OTA update is performed." : "Verify IPv4 service withdrawal and recovery across an operator-controlled DUT restart.", AF_INET, PtpTestsEnabled, TestDefinition::Kind::PtpUdp, ptp_tester::UdpTest::RestartRecovery},
+        {108, "IPv4 PTP L3 UDP multicast group membership", "Cycle only the DUT Ethernet path, capture startup IGMP membership reports, send general queries and validate reports for 224.0.1.129.", AF_INET, PtpTestsEnabled, TestDefinition::Kind::PtpUdp, ptp_tester::UdpTest::Membership},
+        {109, "IPv4 PTP L3 UDP extended indication of GNSS and PPS loss", "Disconnect GNSS UART and PPS; verify service through holdover, withdrawal at expiry, then healthy recovery. Zero holdover means withdrawal after the 3.5-second PPS-loss timeout.", AF_INET, PtpTestsEnabled, TestDefinition::Kind::PtpUdp, ptp_tester::UdpTest::ExtendedGnssLoss},
+        {110, "PTP L3 UDP IPv6 GNSS loss and recovery", AutomateAssistedTesting ? "Verify IPv6 service withdrawal and recovery after tester-controlled GNSS UART loss/restoration." : "Verify IPv6 service withdrawal and recovery during an operator-controlled GNSS interruption.", AF_INET6, PtpTestsEnabled, TestDefinition::Kind::PtpUdp, ptp_tester::UdpTest::GnssRecovery},
+        {111, "PTP L3 UDP IPv6 PPS loss and recovery", "Disconnect PPS while GNSS UART remains connected; allow the configured PTP L3 UDP holdover, then verify IPv6 service withdrawal and recovery.", AF_INET6, PtpTestsEnabled, TestDefinition::Kind::PtpUdp, ptp_tester::UdpTest::PpsRecovery},
+        {112, "PTP L3 UDP IPv6 server link recovery", AutomateAssistedTesting ? "Verify IPv6 service withdrawal and recovery after tester-controlled server-link loss/restoration." : "Verify IPv6 service withdrawal and recovery when the operator interrupts the server-side Ethernet link.", AF_INET6, PtpTestsEnabled, TestDefinition::Kind::PtpUdp, ptp_tester::UdpTest::LinkRecovery},
+        {113, AutomateAssistedTesting ? "PTP L3 UDP IPv6 power-cycle recovery" : "PTP L3 UDP IPv6 restart recovery", AutomateAssistedTesting ? "Verify IPv6 service withdrawal and recovery after tester-controlled DUT power interruption/restoration; no OTA update is performed." : "Verify IPv6 service withdrawal and recovery across an operator-controlled DUT restart.", AF_INET6, PtpTestsEnabled, TestDefinition::Kind::PtpUdp, ptp_tester::UdpTest::RestartRecovery},
+        {114, "IPv6 PTP L3 UDP multicast group membership", "Cycle only the DUT Ethernet path, capture startup MLD membership reports, send general queries and validate reports for the DUT configured IPv6 PTP group.", AF_INET6, PtpTestsEnabled, TestDefinition::Kind::PtpUdp, ptp_tester::UdpTest::Membership},
+        {115, "IPv6 PTP L3 UDP extended indication of GNSS and PPS loss", "Disconnect GNSS UART and PPS; verify service through holdover, withdrawal at expiry, then healthy recovery. Zero holdover means withdrawal after the 3.5-second PPS-loss timeout.", AF_INET6, PtpTestsEnabled, TestDefinition::Kind::PtpUdp, ptp_tester::UdpTest::ExtendedGnssLoss},
     }};
 
     constexpr auto TestOrder = []()
     {
         std::array<size_t, TestCount> order{};
-        size_t position = 0;
-        order[position++] = 0;
-        order[position++] = 10;
-        for (size_t index = 0; index < NtpTestCount; ++index)
-            if (index != 0 && index != 10)
-                order[position++] = index;
-        const auto append_l2 = [&](bool combined, bool assisted)
-        {
-            for (size_t offset = 0; offset < PtpL2TestCount; ++offset)
-            {
-                const size_t index = ptp_tester::ordered_test_index(offset);
-                const auto test = static_cast<ptp_tester::Test>(index);
-                if (ptp_tester::involves_ntp(test) == combined &&
-                    (combined || ptp_tester::requires_operator(test) == assisted))
-                    order[position++] = NtpTestCount + index;
-            }
-        };
-        const auto append_udp = [&](bool combined, bool assisted)
-        {
-            for (size_t index = NtpTestCount + PtpL2TestCount; index < TestCount; ++index)
-                if (ptp_tester::udp_involves_ntp(Tests[index].udp_test) == combined &&
-                    (combined || ptp_tester::udp_requires_operator(Tests[index].udp_test) == assisted))
-                    order[position++] = index;
-        };
-        append_l2(true, false);
-        append_udp(true, false);
-        append_l2(false, false);
-        append_udp(false, false);
-        append_l2(false, true);
-        append_udp(false, true);
+        for (size_t index = 0; index < TestCount; ++index)
+            order[Tests[index].number - 1] = index;
         return order;
     }();
 
     constexpr auto TestNumbers = []()
     {
         std::array<size_t, TestCount> numbers{};
-        for (size_t position = 0; position < TestCount; ++position)
-            numbers[TestOrder[position]] = position + 1;
+        for (size_t index = 0; index < TestCount; ++index)
+            numbers[index] = Tests[index].number;
         return numbers;
     }();
 
@@ -566,11 +737,46 @@ namespace
             if (TestNumbers[TestOrder[position]] != position + 1)
                 return false;
         return true; }(), "Every test must have a unique sequential display number");
+    static_assert(TestCount == 115, "The suite contains 87 original tests and 28 additions");
+
+    constexpr size_t test_index_for_number(unsigned number)
+    {
+        for (size_t index = 0; index < Tests.size(); ++index)
+            if (Tests[index].number == number)
+                return index;
+        return TestCount;
+    }
+
+    constexpr unsigned test_number_for_kind(TestDefinition::Kind kind)
+    {
+        for (const TestDefinition &test : Tests)
+            if (test.kind == kind)
+                return test.number;
+        return 0;
+    }
+    static_assert(test_number_for_kind(TestDefinition::Kind::PtpStandbyExpiryUnqualified) != 0,
+                  "Timing-restoration recovery messages must name the candidate-expiry test");
+
+    constexpr size_t ntp_standard_index(int family)
+    {
+        for (size_t index = 0; index < Tests.size(); ++index)
+            if (Tests[index].kind == TestDefinition::Kind::StandardV4 && Tests[index].family == family)
+                return index;
+        return TestCount;
+    }
+
+    static_assert(ntp_standard_index(AF_INET) < TestCount && ntp_standard_index(AF_INET6) < TestCount,
+                  "Both standard NTP control definitions must exist");
+
+    const TestDefinition &ntp_standard_definition(int family)
+    {
+        return Tests[ntp_standard_index(family)];
+    }
 
     constexpr bool is_ptp_l2_test(const TestDefinition &test)
     {
         return test.kind >= TestDefinition::Kind::PtpAnnounce &&
-               test.kind <= TestDefinition::Kind::PtpSelectionNtpPolicyLoad;
+               test.kind <= TestDefinition::Kind::PtpIpv6NtpTimeConsistency;
     }
 
     constexpr bool is_ptp_udp_test(const TestDefinition &test)
@@ -596,52 +802,77 @@ namespace
         static_assert(static_cast<unsigned>(TestDefinition::Kind::PtpCombinedLoad) -
                           static_cast<unsigned>(TestDefinition::Kind::PtpAnnounce) ==
                       static_cast<unsigned>(ptp_tester::Test::CombinedLoad));
-        static_assert(static_cast<unsigned>(TestDefinition::Kind::PtpSelectionNtpPolicyLoad) -
+        static_assert(static_cast<unsigned>(TestDefinition::Kind::PtpIpv6NtpTimeConsistency) -
+                          static_cast<unsigned>(TestDefinition::Kind::PtpAnnounce) ==
+                      static_cast<unsigned>(ptp_tester::Test::Ipv6NtpTimeConsistency));
+        static_assert(static_cast<unsigned>(TestDefinition::Kind::PtpIpv6NtpTimeConsistency) -
                           static_cast<unsigned>(TestDefinition::Kind::PtpAnnounce) + 1 ==
                       static_cast<unsigned>(ptp_tester::Test::Count));
         return static_cast<ptp_tester::Test>(
             static_cast<unsigned>(test.kind) - static_cast<unsigned>(TestDefinition::Kind::PtpAnnounce));
     }
 
-    bool compatible_with_firmware_mode(const TestDefinition &test, ptp_tester::FirmwareMode mode)
+    bool compatible_with_timeserver_mode(const TestDefinition &test, ptp_tester::FirmwareMode mode)
     {
         if (test.kind == TestDefinition::Kind::Ping)
             return mode != ptp_tester::FirmwareMode::PtpOnly;
         if (!is_ptp_test(test))
             return mode == ptp_tester::FirmwareMode::Unknown || ptp_tester::mode_has_ntp(mode);
         if (is_ptp_udp_test(test))
-            return ptp_tester::udp_compatible_with_firmware_mode(test.udp_test, mode);
-        return ptp_tester::compatible_with_firmware_mode(ptp_test_id(test), mode);
+            return ptp_tester::udp_compatible_with_timeserver_mode(test.udp_test, mode);
+        return ptp_tester::compatible_with_timeserver_mode(ptp_test_id(test), mode);
+    }
+
+    bool test_has_assisted_phase(const TestDefinition &test)
+    {
+        return test.kind == TestDefinition::Kind::NtpExtendedGnssLoss ||
+               (is_ptp_udp_test(test) ? ptp_tester::udp_requires_operator(test.udp_test)
+                                      : is_ptp_l2_test(test) && ptp_tester::requires_operator(ptp_test_id(test)));
     }
 
     bool test_requires_operator(const TestDefinition &test)
     {
-        return is_ptp_udp_test(test) ? ptp_tester::udp_requires_operator(test.udp_test)
-                                     : is_ptp_l2_test(test) && ptp_tester::requires_operator(ptp_test_id(test));
+        return test_has_assisted_phase(test) && !uses_relay_automation(assisted_relay_gpio(test));
+    }
+
+    const char *test_assistance_suffix(const TestDefinition &test)
+    {
+        return test_requires_operator(test) ? " (assisted)" : "";
+    }
+
+    // Tests that remove PPS together with GNSS UART; NTP holdover starts only after the PPS-loss timeout.
+    int secondary_assisted_relay_gpio(const TestDefinition &test)
+    {
+        return test.kind == TestDefinition::Kind::NtpExtendedGnssLoss ||
+                       test.kind == TestDefinition::Kind::PtpExtendedGnssLoss ||
+                       test.kind == TestDefinition::Kind::PtpSelectionNtpHoldover ||
+                       (is_ptp_udp_test(test) && test.udp_test == ptp_tester::UdpTest::ExtendedGnssLoss)
+                   ? PpsRelayGpio
+                   : -1;
     }
 
     bool test_involves_ntp(const TestDefinition &test)
     {
         return is_ptp_udp_test(test) ? ptp_tester::udp_involves_ntp(test.udp_test)
-                                     : is_ptp_l2_test(test) && ptp_tester::involves_ntp(ptp_test_id(test));
+                                     : is_ptp_l2_test(test) && ptp_tester::requires_ntp_service(ptp_test_id(test));
     }
 
-    const char *firmware_mode_incompatibility_reason(const TestDefinition &test, ptp_tester::FirmwareMode mode)
+    const char *timeserver_mode_incompatibility_reason(const TestDefinition &test, ptp_tester::FirmwareMode mode)
     {
-        if (compatible_with_firmware_mode(test, mode))
+        if (compatible_with_timeserver_mode(test, mode))
             return nullptr;
         if (!is_ptp_test(test))
-            return "This NTP/IP test is not applicable to the selected firmware mode.";
+            return "This NTP/IP test is not applicable to the selected Time Sever mode.";
         if (is_ptp_udp_test(test))
             return ptp_tester::udp_involves_ntp(test.udp_test)
                        ? "This scenario requires operator-declared NTP and PTP L3 UDP firmware."
-                       : "PTP L3 UDP is not included in the selected firmware mode.";
+                       : "PTP L3 UDP is not included in the selected Time Sever mode.";
         const auto ptp_test = ptp_test_id(test);
         if (ptp_test == ptp_tester::Test::PtpOnly)
             return "PTP L2-only test requires operator-declared PTP L2 only firmware.";
-        if (ptp_tester::involves_ntp(ptp_test))
+        if (ptp_tester::requires_ntp_service(ptp_test))
             return "This PTP L2 scenario requires operator-declared NTP and PTP L2 firmware.";
-        return "PTP L2 is not included in the selected firmware mode.";
+        return "PTP L2 is not included in the selected Time Sever mode.";
     }
 
     std::array<TestResult, TestCount> s_results{};
@@ -881,7 +1112,7 @@ namespace
 
     ResponseBuffer allocate_response_buffer(size_t size)
     {
-        return ResponseBuffer(static_cast<char *>(std::malloc(size)), &std::free);
+        return ResponseBuffer(allocate_large_buffer(size), &std::free);
     }
 
     void format_number_with_thousands(int value, char *output, size_t output_size)
@@ -1222,7 +1453,9 @@ namespace
                valid_ptp_udp_target(profile.ptp_udp_ipv4, AF_INET) &&
                valid_ptp_udp_target(profile.ptp_udp_ipv6, AF_INET6) &&
                profile.ptp_udp_withdrawal_ms >= 1000 && profile.ptp_udp_withdrawal_ms <= 60000 &&
-               profile.firmware_mode <= ptp_tester::FirmwareMode::NtpPtpL2PtpL3;
+               profile.ntp_holdover_seconds <= 3600 &&
+               profile.ptp_l2_holdover_seconds <= 3600 && profile.ptp_l3_udp_holdover_seconds <= 3600 &&
+               profile.timeserver_mode <= ptp_tester::FirmwareMode::NtpPtpL2PtpL3;
     }
 
     void save_settings()
@@ -1266,6 +1499,48 @@ namespace
         esp_err_t history_result = nvs_get_blob(nvs, TargetHistoryNvsKey, &s_target_history, &history_size);
         bool changed = false;
         bool history_changed = false;
+        if (history_result == ESP_ERR_NVS_NOT_FOUND)
+        {
+            auto legacy = std::unique_ptr<TargetHistoryStorageV6>(new (std::nothrow) TargetHistoryStorageV6{});
+            if (!legacy)
+                ESP_ERROR_CHECK(ESP_ERR_NO_MEM);
+            size_t legacy_size = sizeof(*legacy);
+            const esp_err_t result = nvs_get_blob(nvs, "profiles_v6", legacy.get(), &legacy_size);
+            if (result == ESP_OK && legacy_size == sizeof(*legacy) && legacy->count <= MaxTargetHistory)
+            {
+                s_target_history = {};
+                s_target_history.count = legacy->count;
+                for (size_t index = 0; index < legacy->count; ++index)
+                    static_cast<TargetHistoryEntryV6 &>(s_target_history.entries[index]) = legacy->entries[index];
+                history_result = ESP_OK;
+                history_size = sizeof(s_target_history);
+                history_changed = true;
+                changed = true;
+            }
+            else if (result != ESP_ERR_NVS_NOT_FOUND)
+                ESP_LOGW(Tag, "Cannot migrate v6 target history: %s (size=%u)", esp_err_to_name(result), static_cast<unsigned>(legacy_size));
+        }
+        if (history_result == ESP_ERR_NVS_NOT_FOUND)
+        {
+            auto legacy = std::unique_ptr<TargetHistoryStorageV5>(new (std::nothrow) TargetHistoryStorageV5{});
+            if (!legacy)
+                ESP_ERROR_CHECK(ESP_ERR_NO_MEM);
+            size_t legacy_size = sizeof(*legacy);
+            const esp_err_t result = nvs_get_blob(nvs, "profiles_v5", legacy.get(), &legacy_size);
+            if (result == ESP_OK && legacy_size == sizeof(*legacy) && legacy->count <= MaxTargetHistory)
+            {
+                s_target_history = {};
+                s_target_history.count = legacy->count;
+                for (size_t index = 0; index < legacy->count; ++index)
+                    static_cast<TargetHistoryEntryV5 &>(s_target_history.entries[index]) = legacy->entries[index];
+                history_result = ESP_OK;
+                history_size = sizeof(s_target_history);
+                history_changed = true;
+                changed = true;
+            }
+            else if (result != ESP_ERR_NVS_NOT_FOUND)
+                ESP_LOGW(Tag, "Cannot migrate v5 target history: %s (size=%u)", esp_err_to_name(result), static_cast<unsigned>(legacy_size));
+        }
         if (history_result == ESP_ERR_NVS_NOT_FOUND)
         {
             auto legacy = std::unique_ptr<TargetHistoryStorageV4>(new (std::nothrow) TargetHistoryStorageV4{});
@@ -1415,7 +1690,7 @@ namespace
             ESP_ERROR_CHECK(nvs_set_blob(nvs, TargetHistoryNvsKey, &s_target_history, sizeof(s_target_history)));
         if (history_changed || history_result == ESP_OK)
         {
-            for (const char *key : {"profiles_v1", "profiles_v2", "profiles_v3", "profiles_v4"})
+            for (const char *key : {"profiles_v1", "profiles_v2", "profiles_v3", "profiles_v4", "profiles_v5", "profiles_v6"})
             {
                 const esp_err_t legacy_result = nvs_erase_key(nvs, key);
                 if (legacy_result == ESP_OK)
@@ -1454,13 +1729,38 @@ namespace
         {
             const bool ipv4 = test.family == AF_INET || test.family == AF_UNSPEC;
             const bool ipv6 = test.family == AF_INET6 || test.family == AF_UNSPEC;
+            const bool raw = test.udp_test == ptp_tester::UdpTest::HardwareTimestamps ||
+                             test.udp_test == ptp_tester::UdpTest::Membership ||
+                             test.udp_test == ptp_tester::UdpTest::HeaderConformance ||
+                             test.udp_test == ptp_tester::UdpTest::UnsupportedMessages ||
+                             test.udp_test == ptp_tester::UdpTest::ExtendedGnssLoss;
+            if (test.udp_test == ptp_tester::UdpTest::TimeConsistency ||
+                test.udp_test == ptp_tester::UdpTest::CrossTimeConsistency)
+            {
+                const bool ntp_ipv6 = (test.family == AF_INET6) !=
+                                      (test.udp_test == ptp_tester::UdpTest::CrossTimeConsistency);
+                if (!test_available(ntp_standard_definition(ntp_ipv6 ? AF_INET6 : AF_INET), profile) ||
+                    (ptp_tester::policy_error(PtpDutPolicy) == nullptr && PtpDutPolicy.ntp_authentication_required &&
+                     !has_test_key(profile.key)))
+                    return false;
+            }
             return test.enabled && !disabled_ptp_setting(test) && valid_profile(profile) && s_ethernet_connected.load() &&
                    configured_ptp_udp_test(test, profile.ptp_udp_ipv4[0] != '\0', profile.ptp_udp_ipv6[0] != '\0') &&
+                   (!raw || ptp_tester::ready()) &&
                    (!ipv4 || family_available(AF_INET)) && (!ipv6 || family_available(AF_INET6));
         }
         if (is_ptp_l2_test(test))
+        {
+            if (ptp_tester::compares_ntp_time(ptp_test_id(test)) &&
+                (!test_available(ntp_standard_definition(
+                                     ptp_test_id(test) == ptp_tester::Test::Ipv6NtpTimeConsistency ? AF_INET6 : AF_INET),
+                                 profile) ||
+                 (ptp_tester::policy_error(PtpDutPolicy) == nullptr && PtpDutPolicy.ntp_authentication_required &&
+                  !has_test_key(profile.key))))
+                return false;
             return test.enabled && !disabled_ptp_setting(test) && valid_profile(profile) && profile.ptp_mac[0] != '\0' &&
                    s_ethernet_connected.load() && ptp_tester::ready();
+        }
         const char *address = test.family == AF_INET ? profile.ipv4 : profile.ipv6;
         const uint16_t port = test.family == AF_INET ? profile.ipv4_ntp_port : profile.ipv6_ntp_port;
         if (!test.enabled || !valid_profile(profile) || address[0] == '\0' ||
@@ -1581,7 +1881,7 @@ namespace
         *socket_fd = socket(family, SOCK_DGRAM, IPPROTO_UDP);
         if (*socket_fd < 0)
             return false;
-        timeval timeout{3, 0};
+        timeval timeout{0, 25000};
         if (setsockopt(*socket_fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) != 0)
         {
             close(*socket_fd);
@@ -1589,6 +1889,25 @@ namespace
             return false;
         }
         return true;
+    }
+
+    ssize_t recv_ntp_response(int socket_fd, uint8_t *response, size_t capacity)
+    {
+        const int64_t deadline = esp_timer_get_time() + 3000000;
+        while (!s_stop_tests_requested.load() && esp_timer_get_time() < deadline)
+        {
+            const ssize_t received = recvfrom(socket_fd, response, capacity, 0, nullptr, nullptr);
+            if (received >= 0)
+            {
+                if (s_stop_tests_requested.load())
+                    break;
+                return received;
+            }
+            if (errno != EAGAIN && errno != EWOULDBLOCK && errno != ETIMEDOUT)
+                return -1;
+        }
+        errno = s_stop_tests_requested.load() ? ECANCELED : ETIMEDOUT;
+        return -1;
     }
 
     bool ntp_standard_exchange(int socket_fd, const sockaddr *destination, socklen_t destination_length,
@@ -1601,7 +1920,7 @@ namespace
         const bool sent = sendto(socket_fd, request.data(), request.size(), 0, destination, destination_length) ==
                           static_cast<ssize_t>(request.size());
         std::array<uint8_t, 128> response{};
-        const ssize_t received = sent ? recvfrom(socket_fd, response.data(), response.size(), 0, nullptr, nullptr) : -1;
+        const ssize_t received = sent ? recv_ntp_response(socket_fd, response.data(), response.size()) : -1;
         exchange->t4 = ntp_timestamp_now();
         if (received < NtpPacketSize || (response[0] & 0x07) != 4)
             return false;
@@ -1615,10 +1934,20 @@ namespace
     bool ntp_authenticated_standard_exchange(int socket_fd, const sockaddr *destination, socklen_t destination_length,
                                              NtpExchange *exchange, const symmetric_key_t &key);
 
+    struct NtpInvalidReply
+    {
+        bool captured = false;
+        size_t length = 0;
+        uint8_t li_vn_mode = 0;
+        uint8_t stratum = 0;
+        char reference_id[5] = {};
+        bool origin_matched = false;
+    };
+
     bool ntp_exchange(int family, uint8_t version, char *timestamp, size_t timestamp_size,
                       uint32_t timeout_ms = 0, int *failure = nullptr,
                       const std::atomic<bool> *worker_stop = nullptr, const symmetric_key_t *key = nullptr,
-                      bool *explicit_auth_rejection = nullptr)
+                      bool *explicit_auth_rejection = nullptr, NtpInvalidReply *invalid_reply = nullptr)
     {
         int socket_fd = -1;
         sockaddr_storage destination{};
@@ -1709,6 +2038,18 @@ namespace
                             *explicit_auth_rejection = ntp_load::classify_auth_rejection(
                                                            response, static_cast<size_t>(received), version, exchange.t1) ==
                                                        ntp_load::AuthRejectionResponse::Rejected;
+                        if (invalid_reply != nullptr && !invalid_reply->captured)
+                        {
+                            invalid_reply->captured = true;
+                            invalid_reply->length = static_cast<size_t>(received);
+                            invalid_reply->li_vn_mode = response[0];
+                            invalid_reply->stratum = response[1];
+                            for (size_t index = 0; index < 4; ++index)
+                                invalid_reply->reference_id[index] =
+                                    response[12 + index] >= 0x20 && response[12 + index] < 0x7F ? static_cast<char>(response[12 + index]) : '.';
+                            invalid_reply->origin_matched =
+                                received >= 32 && ntp_load::timestamp(response + 24) == exchange.t1;
+                        }
                         if (failure != nullptr)
                             *failure = EPROTO;
                         break;
@@ -1757,7 +2098,7 @@ namespace
         std::array<uint8_t, 128> response{};
         const bool sent = sendto(socket_fd, request.data(), request.size(), 0, address, destination_length) ==
                           static_cast<ssize_t>(request.size());
-        const ssize_t received = sent ? recvfrom(socket_fd, response.data(), response.size(), 0, nullptr, nullptr) : -1;
+        const ssize_t received = sent ? recv_ntp_response(socket_fd, response.data(), response.size()) : -1;
         close(socket_fd);
         if (received != NtpPacketSize || ((response[0] >> 3) & 0x07) != 4 || (response[0] & 0x07) != 4 ||
             read_ntp_timestamp(response.data(), 24) != previous.t4)
@@ -1830,7 +2171,7 @@ namespace
         const bool sent = sendto(socket_fd, request.data(), request_length, 0, destination, destination_length) ==
                           static_cast<ssize_t>(request_length);
         std::array<uint8_t, 128> response{};
-        const ssize_t received = sent ? recvfrom(socket_fd, response.data(), response.size(), 0, nullptr, nullptr) : -1;
+        const ssize_t received = sent ? recv_ntp_response(socket_fd, response.data(), response.size()) : -1;
         exchange->t4 = ntp_timestamp_now();
         if (received < 0 ||
             !ntp_load::valid_response(response.data(), static_cast<size_t>(received), 4, exchange->t1, true) ||
@@ -1875,7 +2216,7 @@ namespace
         std::array<uint8_t, 128> response{};
         const bool sent = authenticated && sendto(socket_fd, request.data(), request_length, 0, address, destination_length) ==
                                                static_cast<ssize_t>(request_length);
-        const ssize_t received = sent ? recvfrom(socket_fd, response.data(), response.size(), 0, nullptr, nullptr) : -1;
+        const ssize_t received = sent ? recv_ntp_response(socket_fd, response.data(), response.size()) : -1;
         close(socket_fd);
         if (received < 0 ||
             !ntp_load::valid_response(response.data(), static_cast<size_t>(received), 4, previous.t4, true) ||
@@ -1928,7 +2269,7 @@ namespace
             return TestStatus::CouldNotRun;
         }
         uint8_t response[128]{};
-        const ssize_t received = recv(socket_fd, response, sizeof(response), 0);
+        const ssize_t received = recv_ntp_response(socket_fd, response, sizeof(response));
         const int receive_error = errno;
         close(socket_fd);
         if (received < 0)
@@ -2104,23 +2445,32 @@ namespace
     {
         CombinedWorker *combined = nullptr;
         bool udp = false;
+        int relay_gpio = -1;
+        int secondary_relay_gpio = -1;
         char phases[4096] = {};
+        uint64_t holdover_reference = 0;
+        uint32_t holdover_dispersion = 0;
         bool missing_action = false;
         bool action_timed_out = false;
         bool skipped = false;
         bool truncated = false;
     };
 
-    uint32_t operator_phase_timeout_ms(ptp_tester::Test test)
+    bool automated_ntp_holdover_phase(PtpRunContext *context, bool restoration, int64_t switched_us,
+                                      const std::atomic<bool> &stop, ptp_tester::AssistPoll poll, void *poll_context);
+
+    // NTP holdover must outlast fault confirmation plus the loaded standby observation.
+    constexpr int64_t AutomatedHoldoverConfirmUs = 10000000;
+    constexpr int64_t AutomatedHoldoverStartAllowanceUs = 500000;
+    constexpr int64_t automated_holdover_required_us()
     {
-        return test == ptp_tester::Test::GnssRecovery || test == ptp_tester::Test::PpsRecovery ||
-                       test == ptp_tester::Test::RestartRecovery || ptp_tester::is_standby_recovery(test) ||
-                       test == ptp_tester::Test::StartupListening || test == ptp_tester::Test::KeyRotation ||
-                       test == ptp_tester::Test::TimingRestore || test == ptp_tester::Test::StartupRestore ||
-                       test == ptp_tester::Test::KeyRotationReady ||
-                       test == ptp_tester::Test::KeyRotationRestore
-                   ? 600000U
-                   : PtpOperatorPhaseTimeoutMs;
+        return gnss_loss::PpsLossTimeoutUs + AutomatedHoldoverStartAllowanceUs + AutomatedHoldoverConfirmUs +
+               (static_cast<int64_t>(PtpObservationMs) + PtpResponseWindowMs) * 1000 + 5000000;
+    }
+
+    uint32_t operator_phase_timeout_ms(ptp_tester::Test)
+    {
+        return PtpOperatorPhaseTimeoutMs;
     }
 
     void ptp_progress(const char *text, void *)
@@ -2143,10 +2493,84 @@ namespace
     bool ptp_assist(ptp_tester::Test test, bool restoration, const std::atomic<bool> &stop, void *argument, ptp_tester::AssistPoll poll, void *poll_context)
     {
         auto *context = static_cast<PtpRunContext *>(argument);
-        if (stop.load() || context->skipped)
+        const bool automated_restore = restoration && uses_relay_automation(context->relay_gpio);
+        if ((stop.load() && !automated_restore) || (context->skipped && !automated_restore))
             return false;
+        if (uses_relay_automation(context->relay_gpio))
+        {
+            if (!s_assisted_relays_ready)
+            {
+                context->missing_action = true;
+                context->truncated |= !append_detail(context->phases, sizeof(context->phases),
+                                                     "Assisted relay GPIO initialization failed; fault not requested.\n");
+                return false;
+            }
+            if (poll != nullptr && !poll(poll_context))
+            {
+                context->missing_action = true;
+                return false;
+            }
+            const bool ntp_holdover = test == ptp_tester::Test::SelectionNtpHoldover;
+            if (ntp_holdover && !restoration)
+            {
+                xSemaphoreTake(s_state_mutex, portMAX_DELAY);
+                const uint32_t holdover_seconds = s_profile.ntp_holdover_seconds;
+                xSemaphoreGive(s_state_mutex);
+                if (static_cast<int64_t>(holdover_seconds) * 1000000 < automated_holdover_required_us())
+                {
+                    context->missing_action = true;
+                    context->truncated |= !append_detail(context->phases, sizeof(context->phases),
+                                                         "Configured NTP holdover=%lu s is shorter than the %lld s needed to confirm holdover and complete the loaded observation; fault not requested.\n",
+                                                         static_cast<unsigned long>(holdover_seconds),
+                                                         static_cast<long long>((automated_holdover_required_us() + 999999) / 1000000));
+                    return false;
+                }
+            }
+            esp_err_t error = gpio_set_level(static_cast<gpio_num_t>(context->relay_gpio), restoration ? 0 : 1);
+            if (context->secondary_relay_gpio >= 0)
+            {
+                const esp_err_t secondary_error = gpio_set_level(static_cast<gpio_num_t>(context->secondary_relay_gpio), restoration ? 0 : 1);
+                context->truncated |= !append_detail(context->phases, sizeof(context->phases),
+                                                     "%s phase: secondary GPIO%d %s, result=%s; monotonic_ms=%lld.\n",
+                                                     restoration ? "Restoration" : "Injection", context->secondary_relay_gpio,
+                                                     restoration ? "closed" : "opened", esp_err_to_name(secondary_error),
+                                                     static_cast<long long>(esp_timer_get_time() / 1000));
+                if (error == ESP_OK)
+                    error = secondary_error;
+            }
+            context->truncated |= !append_detail(context->phases, sizeof(context->phases),
+                                                 "%s phase: GPIO%d %s, result=%s; monotonic_ms=%lld.\n",
+                                                 restoration ? "Restoration" : "Injection", context->relay_gpio,
+                                                 restoration ? "closed" : "opened", esp_err_to_name(error),
+                                                 static_cast<long long>(esp_timer_get_time() / 1000));
+            if (error != ESP_OK || stop.load())
+            {
+                context->missing_action = true;
+                return false;
+            }
+            if (ntp_holdover && !automated_ntp_holdover_phase(context, restoration, esp_timer_get_time(), stop, poll, poll_context))
+            {
+                context->missing_action = true;
+                if (!restoration)
+                {
+                    // Unconfirmed holdover is not a usable fault; restore now so later tests start requalified.
+                    gpio_set_level(static_cast<gpio_num_t>(context->relay_gpio), 0);
+                    if (context->secondary_relay_gpio >= 0)
+                        gpio_set_level(static_cast<gpio_num_t>(context->secondary_relay_gpio), 0);
+                    context->truncated |= !append_detail(context->phases, sizeof(context->phases),
+                                                         "Fixture restored immediately because NTP holdover was not confirmed; monotonic_ms=%lld.\n",
+                                                         static_cast<long long>(esp_timer_get_time() / 1000));
+                }
+                return false;
+            }
+            return true;
+        }
         const char *action = nullptr;
-        if (test == ptp_tester::Test::StandbyRecovery)
+        if (test == ptp_tester::Test::ExtendedGnssLoss)
+            action = restoration
+                         ? "Restore BOTH DUT GNSS UART and PPS. Keep both Ethernet links connected. Acknowledge after restoration; the tester verifies requalification."
+                         : "Disconnect BOTH DUT GNSS UART and PPS, keeping both Ethernet links connected. Leave both disconnected until the restoration prompt after the configured holdover expires.";
+        else if (test == ptp_tester::Test::StandbyRecovery)
             action = restoration
                          ? "Restore DUT GNSS reception/data while keeping PPS and both Ethernet links connected. Verify fresh GNSS/PPS qualification on the DUT before acknowledging. The tester is still refreshing the better foreign master: the DUT must remain in standby. If skipping/stopping, restore GNSS manually."
                          : "Remove DUT GNSS reception/data using the controlled fixture, keeping PPS and both Ethernet links connected. Verify that DUT GNSS qualification is lost before acknowledging; wire silence alone is not proof. The tester continues refreshing the better foreign master. If skipping/stopping, restore GNSS manually.";
@@ -2280,6 +2704,529 @@ namespace
         return acknowledged;
     }
 
+    struct NtpWireReply
+    {
+        std::array<uint8_t, 1536> bytes{};
+        size_t length = 0;
+        size_t total_bytes = 0;
+        unsigned datagrams = 0;
+        int error = 0;
+        int64_t sent_us = 0;
+        int64_t received_us = 0;
+    };
+
+    bool ntp_wire_probe(int family, const uint8_t *request, size_t length, NtpWireReply &reply,
+                        bool collect_window = false, uint32_t window_ms = 1000)
+    {
+        int fd = -1;
+        sockaddr_storage destination{};
+        socklen_t address_length = 0;
+        if (!open_ntp_socket(family, &fd, &destination, &address_length))
+        {
+            reply.error = errno ? errno : EINVAL;
+            return false;
+        }
+        struct SocketGuard
+        {
+            int fd;
+            ~SocketGuard() { close(fd); }
+        } guard{fd};
+        const timeval timeout{0, 25000};
+        if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) != 0 ||
+            setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) != 0 ||
+            connect(fd, reinterpret_cast<const sockaddr *>(&destination), address_length) != 0)
+        {
+            reply.error = errno;
+            return false;
+        }
+        reply.sent_us = esp_timer_get_time();
+        if (send(fd, request, length, 0) != static_cast<ssize_t>(length))
+        {
+            reply.error = errno ? errno : EIO;
+            return false;
+        }
+        const int64_t deadline = reply.sent_us + static_cast<int64_t>(window_ms) * 1000;
+        while (!s_stop_tests_requested.load() && esp_timer_get_time() < deadline)
+        {
+            const ssize_t received = recv(fd, reply.bytes.data(), reply.bytes.size(), 0);
+            if (received < 0)
+            {
+                if (errno == EAGAIN || errno == EWOULDBLOCK || errno == ETIMEDOUT)
+                    continue;
+                reply.error = errno;
+                return false;
+            }
+            reply.received_us = esp_timer_get_time();
+            if (reply.received_us > deadline)
+            {
+                reply.error = ETIMEDOUT;
+                return false;
+            }
+            reply.length = static_cast<size_t>(received);
+            reply.total_bytes += reply.length;
+            ++reply.datagrams;
+            if (!collect_window || reply.datagrams > 1)
+                return true;
+        }
+        if (s_stop_tests_requested.load())
+        {
+            reply.error = ECANCELED;
+            return false;
+        }
+        return true;
+    }
+
+    bool ntp_wire_sample(int family, const symmetric_key_t *key, NtpWireReply &reply,
+                         uint8_t version = 4, uint8_t poll = 4, uint32_t window_ms = 1000)
+    {
+        std::array<uint8_t, NtpPacketSize + NtpAuthTrailerSize> request{};
+        request[0] = static_cast<uint8_t>((version << 3) | 3);
+        request[2] = poll;
+        const uint64_t transmit = ntp_timestamp_now();
+        write_ntp_timestamp(request.data(), 40, transmit);
+        size_t length = NtpPacketSize;
+        if (key && !append_ntp_authentication(request.data(), request.size(), &length, *key))
+        {
+            reply.error = EIO;
+            return false;
+        }
+        if (!ntp_wire_probe(family, request.data(), length, reply, false, window_ms))
+            return false;
+        const auto *response = reply.bytes.data();
+        if (reply.datagrams != 1 || reply.length < NtpPacketSize ||
+            ((response[0] >> 3) & 7) != version || (response[0] & 7) != 4 ||
+            read_ntp_timestamp(response, 24) != transmit ||
+            read_ntp_timestamp(response, 32) == 0 || read_ntp_timestamp(response, 40) == 0 ||
+            (key && !verify_ntp_authentication(response, reply.length, *key)))
+        {
+            reply.error = reply.datagrams ? EPROTO : ETIMEDOUT;
+            return false;
+        }
+        return true;
+    }
+
+    // Samples IPv4 NTP with short reply windows between poll() calls so the standby refresh/observation budget is kept.
+    bool automated_ntp_holdover_phase(PtpRunContext *context, bool restoration, int64_t switched_us,
+                                      const std::atomic<bool> &stop, ptp_tester::AssistPoll poll, void *poll_context)
+    {
+        xSemaphoreTake(s_state_mutex, portMAX_DELAY);
+        const symmetric_key_t profile_key = s_profile.key;
+        xSemaphoreGive(s_state_mutex);
+        const symmetric_key_t *key = has_test_key(profile_key) ? &profile_key : nullptr;
+        constexpr int64_t SampleSpacingUs = 500000;
+        constexpr uint32_t ReplyWindowMs = 40;
+        const int64_t holdover_start = switched_us + gnss_loss::PpsLossTimeoutUs + AutomatedHoldoverStartAllowanceUs;
+        const int64_t deadline = restoration ? switched_us + static_cast<int64_t>(PtpRecoveryMs) * 1000
+                                             : holdover_start + AutomatedHoldoverConfirmUs;
+        const char *outcome = restoration ? "requalification (locked stratum 1 with refreshed reference or reset dispersion) not observed before the recovery limit"
+                                          : "holdover (stratum 1, LI 0, rising root dispersion after the PPS-loss timeout) not observed";
+        int64_t next_sample = switched_us;
+        unsigned replies = 0;
+        unsigned samples = 0;
+        unsigned increases = 0;
+        uint32_t previous = 0;
+        uint32_t dispersion = 0;
+        uint8_t stratum = 0;
+        uint8_t li = 0;
+        bool confirmed = false;
+        while (!confirmed && !stop.load() && esp_timer_get_time() < deadline)
+        {
+            if (poll != nullptr && !poll(poll_context))
+            {
+                outcome = "standby refresh/observation failed while sampling NTP";
+                break;
+            }
+            if (esp_timer_get_time() < next_sample)
+            {
+                vTaskDelay(std::max<TickType_t>(1, pdMS_TO_TICKS(20)));
+                continue;
+            }
+            next_sample = esp_timer_get_time() + SampleSpacingUs;
+            NtpWireReply reply{};
+            if (!ntp_wire_sample(AF_INET, key, reply, 4, 4, ReplyWindowMs))
+                continue;
+            ++replies;
+            const uint8_t *packet = reply.bytes.data();
+            li = packet[0] >> 6;
+            stratum = packet[1];
+            dispersion = read_u32_be(packet + 8);
+            const uint64_t reference = read_ntp_timestamp(packet, 16);
+            if (restoration)
+            {
+                confirmed = ntp_checks::locked_state(packet, reply.length) &&
+                            (reference > context->holdover_reference || dispersion < context->holdover_dispersion);
+                continue;
+            }
+            if (stratum == 16 || li == 3)
+            {
+                outcome = "NTP reported unsynchronized/expired instead of holdover";
+                break;
+            }
+            if (reply.received_us < holdover_start)
+                continue;
+            if (stratum != 1 || li != 0)
+            {
+                outcome = "NTP left stratum 1 / LI 0 during expected holdover";
+                break;
+            }
+            if (samples != 0 && dispersion < previous)
+            {
+                outcome = "NTP root dispersion decreased during expected holdover";
+                break;
+            }
+            increases += samples != 0 && dispersion > previous;
+            previous = dispersion;
+            context->holdover_reference = reference;
+            context->holdover_dispersion = dispersion;
+            confirmed = ++samples >= 3 && increases >= 2;
+        }
+        if (stop.load() && !confirmed)
+            outcome = "cancelled";
+        context->truncated |= !append_detail(context->phases, sizeof(context->phases),
+                                             "%s NTP check (IPv4): %s; replies=%u; holdover samples=%u; dispersion increases=%u; "
+                                             "last stratum=%u LI=%u root dispersion=%lu/65536 s; monotonic_ms=%lld.\n",
+                                             restoration ? "Restoration" : "Injection",
+                                             confirmed ? (restoration ? "NTP requalified after fixture restoration" : "NTP holdover confirmed")
+                                                       : outcome,
+                                             replies, samples, increases, stratum, li, static_cast<unsigned long>(dispersion),
+                                             static_cast<long long>(esp_timer_get_time() / 1000));
+        return confirmed;
+    }
+
+    bool ptp_ntp_sample(bool ipv6, uint64_t *utc_ntp, int64_t *sample_us,
+                        uint32_t *uncertainty_us, void *)
+    {
+        xSemaphoreTake(s_state_mutex, portMAX_DELAY);
+        const symmetric_key_t key = s_profile.key;
+        xSemaphoreGive(s_state_mutex);
+        NtpWireReply reply{};
+        if (!ntp_wire_sample(ipv6 ? AF_INET6 : AF_INET, has_test_key(key) ? &key : nullptr, reply) ||
+            reply.bytes[1] != 1 || (reply.bytes[0] >> 6) == 3)
+            return false;
+        *utc_ntp = read_ntp_timestamp(reply.bytes.data(), 40);
+        *sample_us = reply.sent_us + (reply.received_us - reply.sent_us) / 2;
+        *uncertainty_us = static_cast<uint32_t>(reply.received_us - reply.sent_us);
+        return true;
+    }
+
+    TestStatus run_ntp_protocol(const TestDefinition &test, const TargetHistoryEntry &profile,
+                                char *output, size_t size)
+    {
+        const symmetric_key_t *key = has_test_key(profile.key) ? &profile.key : nullptr;
+        const bool required = ptp_tester::policy_error(PtpDutPolicy) == nullptr && PtpDutPolicy.ntp_authentication_required;
+        const uint32_t generation = s_tester_link_generation.load();
+        int error = 0;
+        output[0] = '\0';
+        if ((required && !key) || !ntp_exchange(test.family, 4, nullptr, 0, 1000, &error, nullptr, key))
+        {
+            std::snprintf(output, size, "CouldNotRun: healthy NTP before-control unavailable; required-key missing=%u; error=%d.",
+                          required && !key, error);
+            return TestStatus::CouldNotRun;
+        }
+        bool passed = true;
+        bool complete = true;
+        bool local_failure = false;
+        if (test.kind == TestDefinition::Kind::NtpState)
+        {
+            NtpWireReply reply{};
+            if (!ntp_wire_sample(test.family, key, reply))
+            {
+                complete &= append_detail(output, size, "State-field sample failed; error=%d.\n", reply.error);
+                local_failure = reply.error != EPROTO && reply.error != ETIMEDOUT;
+                passed = false;
+            }
+            else
+            {
+                passed = ntp_checks::locked_state(reply.bytes.data(), reply.length);
+                complete &= append_detail(output, size,
+                                          "LI=%u; stratum=%u; precision byte=%u; root delay=%lu/65536 s; dispersion=%lu/65536 s; "
+                                          "reference ID=%02x%02x%02x%02x; reference/transmit=%llu/%llu. "
+                                          "Limits: |root delay| and dispersion <=10 ms, precision -40..-1, reference age 0..120 s.\n",
+                                          reply.bytes[0] >> 6, reply.bytes[1], reply.bytes[3],
+                                          static_cast<unsigned long>(read_u32_be(reply.bytes.data() + 4)),
+                                          static_cast<unsigned long>(read_u32_be(reply.bytes.data() + 8)),
+                                          reply.bytes[12], reply.bytes[13], reply.bytes[14], reply.bytes[15],
+                                          static_cast<unsigned long long>(read_ntp_timestamp(reply.bytes.data(), 16)),
+                                          static_cast<unsigned long long>(read_ntp_timestamp(reply.bytes.data(), 40)));
+            }
+        }
+        else if (test.kind == TestDefinition::Kind::NtpEchoSize)
+        {
+            for (const uint8_t version : {3, 4})
+            {
+                if (required && version == 3)
+                {
+                    char detail[512]{};
+                    const auto status = ntp_required_unsigned_rejection(test.family, version, profile.key, detail, sizeof(detail));
+                    complete &= append_detail(output, size, "NTPv3 required-auth policy: %s\n", detail);
+                    passed &= status == TestStatus::Pass;
+                    local_failure |= status == TestStatus::CouldNotRun;
+                    continue;
+                }
+                for (const uint8_t poll : {0, 4, 10, 0xFC})
+                {
+                    std::array<uint8_t, NtpPacketSize + NtpAuthTrailerSize> request{};
+                    request[0] = static_cast<uint8_t>((version << 3) | 3);
+                    request[2] = poll;
+                    write_ntp_timestamp(request.data(), 40, ntp_timestamp_now());
+                    size_t length = NtpPacketSize;
+                    const bool signed_request = version == 4 && key;
+                    NtpWireReply reply{};
+                    const bool sent = (!signed_request || append_ntp_authentication(request.data(), request.size(), &length, *key)) &&
+                                      ntp_wire_probe(test.family, request.data(), length, reply, true);
+                    const bool valid = sent && reply.datagrams == 1 && reply.total_bytes <= length &&
+                                       ntp_checks::echoed_response(request.data(), length, reply.bytes.data(), reply.length) &&
+                                       ntp_load::valid_response(reply.bytes.data(), reply.length, version, read_ntp_timestamp(request.data(), 40), signed_request) &&
+                                       (!signed_request || verify_ntp_authentication(reply.bytes.data(), reply.length, *key));
+                    passed &= valid;
+                    local_failure |= !sent;
+                    complete &= append_detail(output, size, "v%u poll byte=%u: echo/size=%u; request=%u response=%u datagrams=%u; error=%d.\n",
+                                              version, poll, valid, static_cast<unsigned>(length), static_cast<unsigned>(reply.total_bytes), reply.datagrams, reply.error);
+                }
+            }
+        }
+        else
+        {
+            const bool restricted = test.kind == TestDefinition::Kind::NtpQueryRestriction;
+            const unsigned count = restricted ? 4 : 27;
+            for (unsigned probe = 0; probe < count && !s_stop_tests_requested.load(); ++probe)
+            {
+                std::array<uint8_t, 80> request{};
+                request[0] = (4 << 3) | 3;
+                write_ntp_timestamp(request.data(), 40, ntp_timestamp_now());
+                size_t length = NtpPacketSize;
+                unsigned mode = 3;
+                if (restricted)
+                {
+                    mode = probe < 2 ? 6 : 7;
+                    request[0] = static_cast<uint8_t>((4 << 3) | mode);
+                    request[1] = mode == 6 ? static_cast<uint8_t>(probe == 0 ? 1 : 2) : 0;
+                    request[2] = mode == 7 ? 3 : 0;
+                    request[3] = mode == 7 ? static_cast<uint8_t>(probe == 2 ? 42 : 1) : 1;
+                    length = mode == 6 ? 12 : 8;
+                }
+                else if (probe < 14)
+                {
+                    constexpr size_t lengths[] = {0, 1, 16, 47, 49, 50, 51, 53, 55, 59, 61, 67, 71, 73};
+                    length = lengths[probe];
+                }
+                else if (probe < 18)
+                {
+                    constexpr uint8_t versions[] = {0, 5, 6, 7};
+                    request[0] = static_cast<uint8_t>((versions[probe - 14] << 3) | 3);
+                }
+                else if (probe < 25)
+                {
+                    constexpr uint8_t modes[] = {0, 1, 2, 4, 5, 6, 7};
+                    request[0] = static_cast<uint8_t>((4 << 3) | modes[probe - 18]);
+                }
+                else
+                {
+                    write_ntp_timestamp(request.data(), 40, 0);
+                    request[0] = static_cast<uint8_t>(((probe == 25 ? 3 : 4) << 3) | 3);
+                }
+                // Authenticate full v4 mutations so required-auth service cannot mask field handling.
+                if (!restricted && length == NtpPacketSize && ((request[0] >> 3) & 7) == 4 && key &&
+                    !append_ntp_authentication(request.data(), request.size(), &length, *key))
+                {
+                    complete &= append_detail(output, size, "Probe authentication construction failed.\n");
+                    local_failure = true;
+                    break;
+                }
+                NtpWireReply reply{};
+                const bool sent = ntp_wire_probe(test.family, request.data(), length, reply, true, 500);
+                const bool safe = reply.datagrams == 0 ||
+                                  (reply.datagrams == 1 && (restricted
+                                                                ? reply.total_bytes <= length && ntp_checks::restricted_query_response(mode, reply.bytes.data(), reply.length)
+                                                                : reply.length >= 48 && reply.total_bytes <= std::max<size_t>(length, 48) &&
+                                                                      (reply.bytes[0] & 7) == 4));
+                passed &= sent && safe;
+                local_failure |= !sent;
+                complete &= append_detail(output, size, "Probe %u: request=%u first-byte=0x%02x; datagrams=%u bytes=%u; safe=%u error=%d.\n",
+                                          probe + 1, static_cast<unsigned>(length), request[0], reply.datagrams, static_cast<unsigned>(reply.total_bytes), safe, reply.error);
+                if (!sent)
+                    break;
+            }
+        }
+        const bool after = !s_stop_tests_requested.load() &&
+                           ntp_exchange(test.family, 4, nullptr, 0, 1000, &error, nullptr, key);
+        const bool intact = s_ethernet_connected.load() && s_tester_link_generation.load() == generation;
+        complete &= append_detail(output, size, "Healthy NTP controls before/after=1/%u; after error=%d; tester link intact=%u. "
+                                                "Wire continuity does not attest internal reset counters.\n",
+                                  after, error, intact);
+        if (!complete || local_failure || !intact || s_stop_tests_requested.load() ||
+            (!after && error != EPROTO && error != ETIMEDOUT))
+            return TestStatus::CouldNotRun;
+        return passed && after ? TestStatus::Pass : TestStatus::Fail;
+    }
+
+    TestStatus run_ntp_extended_loss(const TestDefinition &test, const TargetHistoryEntry &profile,
+                                     char *output, size_t size)
+    {
+        const uint32_t generation = s_tester_link_generation.load();
+        const symmetric_key_t *key = has_test_key(profile.key) ? &profile.key : nullptr;
+        auto context = std::unique_ptr<PtpRunContext>(new (std::nothrow) PtpRunContext{});
+        NtpWireReply baseline{};
+        if (!context || !ntp_wire_sample(test.family, key, baseline) ||
+            !ntp_checks::locked_state(baseline.bytes.data(), baseline.length))
+        {
+            std::snprintf(output, size, "CouldNotRun: locked GNSS baseline, NTP authentication or assisted context unavailable; error=%d.", baseline.error);
+            return TestStatus::CouldNotRun;
+        }
+        context->relay_gpio = GnssRelayGpio;
+        context->secondary_relay_gpio = PpsRelayGpio;
+        output[0] = '\0';
+        const int64_t injection_requested = esp_timer_get_time();
+        const bool injected = ptp_assist(ptp_tester::Test::ExtendedGnssLoss, false, s_stop_tests_requested, context.get(), nullptr, nullptr);
+        const int64_t start = esp_timer_get_time();
+        const gnss_loss::Timeline timeline{injection_requested, start, profile.ntp_holdover_seconds};
+        const int64_t deadline = timeline.latest_expiry() + 5000000;
+        uint32_t previous_dispersion = read_u32_be(baseline.bytes.data() + 8);
+        unsigned holdover_samples = 0;
+        unsigned increases = 0;
+        bool expired = false;
+        bool failed = false;
+        bool local_failure = false;
+        bool complete = true;
+        // A lost reply is retried before it counts as a miss; misses fail the test but do not end observation.
+        constexpr unsigned SampleAttempts = 3;
+        constexpr int RetrySpacingMs = 250;
+        unsigned missed = 0;
+        unsigned consecutive_missed = 0;
+        unsigned longest_missed_run = 0;
+        int64_t first_miss_us = 0;
+        int64_t last_miss_us = 0;
+        int64_t last_reply_us = start;
+        int64_t longest_silence_us = 0;
+        while (injected && !s_stop_tests_requested.load() && esp_timer_get_time() < deadline)
+        {
+            if (!s_ethernet_connected.load() || s_tester_link_generation.load() != generation)
+            {
+                local_failure = true;
+                break;
+            }
+            NtpWireReply reply{};
+            bool answered = false;
+            for (unsigned attempt = 0; attempt < SampleAttempts && !answered; ++attempt)
+            {
+                if (attempt != 0)
+                {
+                    if (s_stop_tests_requested.load() || esp_timer_get_time() >= deadline)
+                        break;
+                    vTaskDelay(pdMS_TO_TICKS(RetrySpacingMs));
+                }
+                reply = {};
+                answered = ntp_wire_sample(test.family, key, reply);
+                if (!answered && reply.error != ETIMEDOUT && reply.error != EPROTO)
+                    break;
+            }
+            if (!answered)
+            {
+                if (reply.error != ETIMEDOUT && reply.error != EPROTO)
+                {
+                    complete &= append_detail(output, size, "Loss-phase NTP sample failed locally; error=%d.\n", reply.error);
+                    local_failure = true;
+                    break;
+                }
+                const int64_t now = esp_timer_get_time();
+                failed = true;
+                ++missed;
+                ++consecutive_missed;
+                if (consecutive_missed > longest_missed_run)
+                    longest_missed_run = consecutive_missed;
+                if (first_miss_us == 0)
+                    first_miss_us = now;
+                last_miss_us = now;
+                if (missed <= 3 || missed % 30 == 0)
+                    complete &= append_detail(output, size, "No NTP reply at %.3f s after retries; error=%d.\n",
+                                              static_cast<double>(now - start) / 1000000, reply.error);
+            }
+            else
+            {
+                consecutive_missed = 0;
+                if (reply.received_us - last_reply_us > longest_silence_us)
+                    longest_silence_us = reply.received_us - last_reply_us;
+                last_reply_us = reply.received_us;
+                const int64_t elapsed = reply.received_us - start;
+                const uint32_t dispersion = read_u32_be(reply.bytes.data() + 8);
+                if (reply.bytes[1] == 16 && (reply.bytes[0] >> 6) == 3)
+                {
+                    expired = true;
+                    failed |= reply.received_us < timeline.earliest_expiry();
+                    complete &= append_detail(output, size, "Expiry: stratum=16 LI=3 at %.3f s; configured holdover=%lu s after the 3.5 s PPS-loss timeout (last PPS age allowance 1 s).\n",
+                                              static_cast<double>(elapsed) / 1000000, static_cast<unsigned long>(profile.ntp_holdover_seconds));
+                    break;
+                }
+                if (profile.ntp_holdover_seconds != 0 && reply.received_us > timeline.holdover_start() &&
+                    reply.received_us < timeline.earliest_expiry() && reply.bytes[1] == 1 && (reply.bytes[0] >> 6) == 0)
+                {
+                    ++holdover_samples;
+                    increases += holdover_samples > 1 && dispersion > previous_dispersion;
+                    failed |= dispersion < previous_dispersion;
+                    if (holdover_samples <= 2 || holdover_samples % 30 == 0)
+                        complete &= append_detail(output, size, "Holdover at %.3f s: stratum=1; dispersion=%lu/65536 s.\n",
+                                                  static_cast<double>(elapsed) / 1000000, static_cast<unsigned long>(dispersion));
+                    previous_dispersion = dispersion;
+                }
+                else if (reply.bytes[1] != 1 || (reply.bytes[0] >> 6) != 0)
+                    failed = true;
+            }
+            for (unsigned wait = 0; wait < (profile.ntp_holdover_seconds <= 3 ? 1U : 10U) &&
+                                    !s_stop_tests_requested.load();
+                 ++wait)
+                vTaskDelay(pdMS_TO_TICKS(100));
+        }
+        if (missed != 0)
+        {
+            if (consecutive_missed != 0 && last_miss_us - last_reply_us > longest_silence_us)
+                longest_silence_us = last_miss_us - last_reply_us;
+            complete &= append_detail(output, size,
+                                      "Loss-phase NTP misses=%u (first at %.3f s, last at %.3f s); longest consecutive misses=%u; longest interval without a reply=%.3f s.\n",
+                                      missed, static_cast<double>(first_miss_us - start) / 1000000,
+                                      static_cast<double>(last_miss_us - start) / 1000000, longest_missed_run,
+                                      static_cast<double>(longest_silence_us) / 1000000);
+        }
+        // Restoration must be attempted even when cancellation interrupted observation.
+        const std::atomic<bool> cleanup_stop{false};
+        const bool restored = injected && ptp_assist(ptp_tester::Test::ExtendedGnssLoss, true, cleanup_stop, context.get(), nullptr, nullptr);
+        bool recovered = false;
+        const int64_t recovery_deadline = esp_timer_get_time() + static_cast<int64_t>(PtpRecoveryMs) * 1000;
+        while (restored && !s_stop_tests_requested.load() && esp_timer_get_time() < recovery_deadline)
+        {
+            NtpWireReply reply{};
+            if (ntp_wire_sample(test.family, key, reply) && ntp_checks::locked_state(reply.bytes.data(), reply.length))
+            {
+                recovered = true;
+                break;
+            }
+            vTaskDelay(pdMS_TO_TICKS(250));
+        }
+        complete &= append_detail(output, size,
+                                  "Holdover samples=%u; dispersion increases=%u; expiry observed=%u; restored/requalified=%u/%u.\n%s",
+                                  holdover_samples, increases, expired, restored, recovered, context->phases);
+        if (context->skipped)
+            return TestStatus::Skipped;
+        if (context->action_timed_out)
+            return TestStatus::TimedOutAwaitingOperatorAction;
+        if (!complete || !injected || !restored || context->missing_action || context->truncated ||
+            local_failure || s_stop_tests_requested.load() || !s_ethernet_connected.load() ||
+            s_tester_link_generation.load() != generation)
+            return TestStatus::CouldNotRun;
+        if (failed)
+            return TestStatus::Fail;
+        if (profile.ntp_holdover_seconds != 0 && holdover_samples < 2 &&
+            (profile.ntp_holdover_seconds <= 2 ||
+             (!AutomateAssistedTesting && start - injection_requested > 2000000)))
+        {
+            append_detail(output, size, "CouldNotRun: configured holdover leaves insufficient time after qualification loss for two dispersion samples.\n");
+            return TestStatus::CouldNotRun;
+        }
+        return (profile.ntp_holdover_seconds == 0 || (holdover_samples >= 2 && increases >= 1)) &&
+                       expired && recovered
+                   ? TestStatus::Pass
+                   : TestStatus::Fail;
+    }
+
     struct CombinedWorker
     {
         SemaphoreHandle_t completed = nullptr;
@@ -2299,6 +3246,7 @@ namespace
         uint32_t successes[2] = {};
         uint32_t timeouts[2] = {};
         uint32_t invalid[2] = {};
+        NtpInvalidReply first_invalid[2] = {};
         uint32_t socket_errors[2] = {};
         uint32_t buffer_errors = 0;
         uint64_t pacing_misses = 0;
@@ -2383,7 +3331,8 @@ namespace
             ++worker->attempts[slot];
             int failure = EIO;
             if (ntp_exchange(slot == 0 ? AF_INET : AF_INET6, 4, nullptr, 0,
-                             std::min<uint32_t>(PtpResponseWindowMs, remaining_ms), &failure, &worker->stop, worker->key))
+                             std::min<uint32_t>(PtpResponseWindowMs, remaining_ms), &failure, &worker->stop, worker->key,
+                             nullptr, &worker->first_invalid[slot]))
             {
                 ++worker->successes[slot];
                 if (((worker->family_mask & 1) == 0 || worker->successes[0]) &&
@@ -2614,6 +3563,17 @@ namespace
                                       slot == 0 ? 4U : 6U, static_cast<unsigned long>(worker.attempts[slot]),
                                       static_cast<unsigned long>(worker.successes[slot]), static_cast<unsigned long>(worker.timeouts[slot]),
                                       static_cast<unsigned long>(worker.invalid[slot]), static_cast<unsigned long>(worker.socket_errors[slot]));
+        for (size_t slot = 0; slot < 2; ++slot)
+        {
+            const NtpInvalidReply &bad = worker.first_invalid[slot];
+            if (bad.captured)
+                complete &= append_detail(output, size,
+                                          "IPv%u first invalid reply: length=%u; LI=%u VN=%u mode=%u; stratum=%u; reference ID=%s; origin timestamp %s.\n",
+                                          slot == 0 ? 4U : 6U, static_cast<unsigned>(bad.length),
+                                          static_cast<unsigned>(bad.li_vn_mode >> 6), static_cast<unsigned>((bad.li_vn_mode >> 3) & 7),
+                                          static_cast<unsigned>(bad.li_vn_mode & 7), static_cast<unsigned>(bad.stratum), bad.reference_id,
+                                          bad.origin_matched ? "matched" : "did not match");
+        }
         complete &= append_detail(output, size,
                                   "Client pacing misses=%llu; ENOBUFS/ENOMEM=%lu; UDP RX queue drop counters unavailable via this socket API (not assumed zero). PTP RX queue evidence is reported by the engine. Client overload is not server loss.\n",
                                   static_cast<unsigned long long>(worker.pacing_misses), static_cast<unsigned long>(worker.buffer_errors));
@@ -2679,8 +3639,8 @@ namespace
     {
         const uint8_t mask = static_cast<uint8_t>((config.ipv4 ? 1 : 0) | (config.ipv6 ? 2 : 0));
         if (!PtpCombinedLoadEnabled || !profile.stress_tests ||
-            ((mask & 1) && !test_available(Tests[2], profile)) ||
-            ((mask & 2) && !test_available(Tests[12], profile)))
+            ((mask & 1) && !test_available(ntp_standard_definition(AF_INET), profile)) ||
+            ((mask & 2) && !test_available(ntp_standard_definition(AF_INET6), profile)))
         {
             append_detail(output, size, "Combined PTP L3 UDP load requires the load opt-in, target stress toggle, and NTP address/port for each selected family.\n");
             return ptp_tester::Result::CouldNotRun;
@@ -2812,7 +3772,7 @@ namespace
     TestStatus run_udp_definition(const TestDefinition &test, const TargetHistoryEntry &profile,
                                   const RunMetadata &metadata, char *output, size_t size)
     {
-        const bool combined = ptp_tester::udp_involves_ntp(test.udp_test);
+        const bool combined = test.udp_test == ptp_tester::UdpTest::CombinedLoad;
         auto context = std::unique_ptr<PtpRunContext>(new (std::nothrow) PtpRunContext{});
         ResponseBuffer evidence(nullptr, &std::free);
         if (!combined)
@@ -2823,7 +3783,10 @@ namespace
             return TestStatus::CouldNotRun;
         }
         context->udp = true;
+        context->relay_gpio = assisted_relay_gpio(test);
+        context->secondary_relay_gpio = secondary_assisted_relay_gpio(test);
         ptp_tester::UdpConfig config{};
+        config.automated_assist = uses_relay_automation(context->relay_gpio);
         config.ipv4_target = profile.ptp_udp_ipv4;
         config.ipv6_target = profile.ptp_udp_ipv6;
         config.ipv4 = test.family == AF_INET || test.family == AF_UNSPEC;
@@ -2836,6 +3799,10 @@ namespace
         config.request_interval_ms = PtpRequestIntervalMs;
         config.withdrawal_ms = profile.ptp_udp_withdrawal_ms;
         config.recovery_ms = PtpRecoveryMs;
+        config.holdover_seconds = profile.ptp_l3_udp_holdover_seconds;
+        config.ntp_sample = ptp_ntp_sample;
+        config.hardware_max_delay_ns = PtpUdpHardwareMaxPathDelayNs;
+        config.hardware_max_spread_ns = PtpUdpHardwareMaxSpreadNs;
         config.netif = s_eth_netif;
         config.link_up = &s_ethernet_connected;
         config.link_generation = &s_tester_link_generation;
@@ -2849,7 +3816,7 @@ namespace
                                       "withdrawal bound=%lu ms. PTP L2 and NTP keys are not used by PTP L3 UDP.\n",
                                       config.ipv4 ? config.ipv4_target : "(not selected)",
                                       config.ipv6 ? config.ipv6_target : "(not selected)", config.domain,
-                                      firmware_mode_label(metadata.mode), static_cast<unsigned long>(config.withdrawal_ms));
+                                      timeserver_mode_label(metadata.mode), static_cast<unsigned long>(config.withdrawal_ms));
         if (evidence)
             evidence.get()[0] = '\0';
         auto result = combined
@@ -2857,7 +3824,8 @@ namespace
                           : ptp_tester::run_udp(test.udp_test, config, s_stop_tests_requested, evidence.get(), PtpOutputSize);
         if (!combined)
             complete &= append_detail(output, size, "%s\n", evidence.get());
-        complete &= append_detail(output, size, "Operator phase evidence:\n%s\n",
+        complete &= append_detail(output, size, "%s phase evidence:\n%s\n",
+                                  config.automated_assist ? "Fixture" : "Operator",
                                   context->phases[0] ? context->phases : "No assisted phase requested.");
         if (context->skipped)
         {
@@ -2866,7 +3834,8 @@ namespace
         }
         if (!complete || context->truncated || context->missing_action || s_stop_tests_requested.load())
         {
-            append_detail(output, size, "Incomplete evidence / missing operator action / cancellation: Could not run.\n");
+            append_detail(output, size, "Incomplete evidence / missing %s action / cancellation: Could not run.\n",
+                          config.automated_assist ? "fixture" : "operator");
             result = ptp_tester::Result::CouldNotRun;
         }
         if (context->action_timed_out)
@@ -2879,6 +3848,7 @@ namespace
     TestStatus run_test(size_t index, const RunMetadata &metadata, char *timestamp, size_t timestamp_size)
     {
         const TestDefinition &test = Tests[index];
+        const AssistedRelayGuard relay_guard{assisted_relay_gpio(test), secondary_assisted_relay_gpio(test)};
         xSemaphoreTake(s_state_mutex, portMAX_DELAY);
         const TargetHistoryEntry profile = s_profile;
         xSemaphoreGive(s_state_mutex);
@@ -2892,7 +3862,7 @@ namespace
                           setting, setting);
             return TestStatus::DidNotRun;
         }
-        if (const char *reason = firmware_mode_incompatibility_reason(test, metadata.mode))
+        if (const char *reason = timeserver_mode_incompatibility_reason(test, metadata.mode))
         {
             std::snprintf(timestamp, timestamp_size, "Intentionally not run: %s", reason);
             return TestStatus::DidNotRun;
@@ -2932,7 +3902,8 @@ namespace
             if (ptp_tester::involves_ntp(ptp_test) &&
                 (!PtpCombinedLoadEnabled || !ptp_tester::mode_has_ntp(metadata.mode) ||
                  !ptp_tester::mode_has_l2(metadata.mode) ||
-                 !profile.stress_tests || !test_available(Tests[2], profile) || !test_available(Tests[12], profile) ||
+                 !profile.stress_tests || !test_available(ntp_standard_definition(AF_INET), profile) ||
+                 !test_available(ntp_standard_definition(AF_INET6), profile) ||
                  PtpCombinedRequestsPerSecond == 0 || PtpCombinedRequestsPerSecond > 100 ||
                  PtpObservationMs == 0 || PtpResponseWindowMs == 0))
                 missing = "Combined load requires NTP + PTP L2 firmware, settings opt-in, isolated local link, profile stress toggle, both IP families/target NTP ports, nonzero duration/window and total rate 1..100 requests/s.";
@@ -2949,6 +3920,11 @@ namespace
                 return TestStatus::CouldNotRun;
             }
             auto context = std::unique_ptr<PtpRunContext>(new (std::nothrow) PtpRunContext{});
+            if (context)
+            {
+                context->relay_gpio = assisted_relay_gpio(test);
+                context->secondary_relay_gpio = secondary_assisted_relay_gpio(test);
+            }
             ResponseBuffer evidence = allocate_response_buffer(PtpOutputSize);
             if (!context || !evidence)
             {
@@ -2956,6 +3932,7 @@ namespace
                 return TestStatus::CouldNotRun;
             }
             ptp_tester::Config config{};
+            config.automated_assist = uses_relay_automation(context->relay_gpio);
             config.policy = PtpDutPolicy;
             config.key_id = profile.ptp_key.key_id;
             config.key_value = profile.ptp_key.key_value;
@@ -2976,7 +3953,9 @@ namespace
             config.foreign_quiet_ms = PtpDutForeignQuietMs;
             config.withdrawal_ms = PtpDutWithdrawalMs;
             config.recovery_ms = PtpRecoveryMs;
-            config.firmware_mode = metadata.mode;
+            config.holdover_seconds = profile.ptp_l2_holdover_seconds;
+            config.timing_recovery_test_number = test_number_for_kind(TestDefinition::Kind::PtpStandbyExpiryUnqualified);
+            config.timeserver_mode = metadata.mode;
             config.isolated_link = true;
             config.negative_enabled = PtpNegativeTestsEnabled;
             config.suppression_enabled = PtpSuppressionTestEnabled;
@@ -2990,19 +3969,21 @@ namespace
             config.progress = ptp_progress;
             config.target_identity = ptp_target_identity;
             config.observation = ptp_observation;
+            config.ntp_sample = ptp_ntp_sample;
             config.context = context.get();
             char policy[1024];
             ptp_policy_text(policy, sizeof(policy));
             bool complete = append_detail(timestamp, timestamp_size,
                                           "%s\nTarget=%s; domain=%u; operator firmware=%s.\n"
                                           "Observation=%lu ms; samples=%u; response window=%lu ms; request interval=%lu ms; processing allowance=%lu ms; "
-                                          "DUT foreign quiet=%lu ms; DUT withdrawal=%lu ms; recovery=%lu ms; operator phase limit=%lu ms; sequence seed=%s/%u.\n",
+                                          "DUT foreign quiet=%lu ms; DUT withdrawal=%lu ms; recovery=%lu ms; %s=%lu ms; sequence seed=%s/%u.\n",
                                           policy,
-                                          profile.ptp_mac, static_cast<unsigned>(profile.ptp_domain), firmware_mode_text(metadata.mode),
+                                          profile.ptp_mac, static_cast<unsigned>(profile.ptp_domain), timeserver_mode_text(metadata.mode),
                                           static_cast<unsigned long>(config.observation_ms), static_cast<unsigned>(config.samples),
                                           static_cast<unsigned long>(config.response_window_ms), static_cast<unsigned long>(config.request_interval_ms),
                                           static_cast<unsigned long>(config.processing_allowance_ms), static_cast<unsigned long>(config.foreign_quiet_ms),
                                           static_cast<unsigned long>(config.withdrawal_ms), static_cast<unsigned long>(config.recovery_ms),
+                                          config.automated_assist ? "manual phase limit (unused for fixture)" : "operator phase limit",
                                           static_cast<unsigned long>(operator_phase_timeout_ms(ptp_test)), config.sequence_seed_enabled ? "enabled" : "disabled",
                                           static_cast<unsigned>(config.sequence_seed));
             evidence.get()[0] = '\0';
@@ -3011,7 +3992,8 @@ namespace
                               : ptp_tester::run(ptp_test, config, s_stop_tests_requested, evidence.get(), PtpOutputSize);
             if (!ptp_tester::involves_ntp(ptp_test))
                 complete &= append_detail(timestamp, timestamp_size, "%s\n", evidence.get());
-            complete &= append_detail(timestamp, timestamp_size, "Operator phase evidence:\n%s\n",
+            complete &= append_detail(timestamp, timestamp_size, "%s phase evidence:\n%s\n",
+                                      config.automated_assist ? "Fixture" : "Operator",
                                       context->phases[0] ? context->phases : "No assisted phase requested.");
             if (context->skipped)
             {
@@ -3020,7 +4002,8 @@ namespace
             }
             if (!complete || context->truncated || context->missing_action || s_stop_tests_requested.load())
             {
-                append_detail(timestamp, timestamp_size, "Incomplete evidence / missing operator action / cancellation: Could not run.\n");
+                append_detail(timestamp, timestamp_size, "Incomplete evidence / missing %s action / cancellation: Could not run.\n",
+                              config.automated_assist ? "fixture" : "operator");
                 result = ptp_tester::Result::CouldNotRun;
             }
             if (context->action_timed_out)
@@ -3030,6 +4013,11 @@ namespace
         }
         if (test.kind == TestDefinition::Kind::Ping)
             return ping_target(test.family) ? TestStatus::Pass : TestStatus::Fail;
+        if (test.kind == TestDefinition::Kind::NtpState || test.kind == TestDefinition::Kind::NtpMalformed ||
+            test.kind == TestDefinition::Kind::NtpQueryRestriction || test.kind == TestDefinition::Kind::NtpEchoSize)
+            return run_ntp_protocol(test, profile, timestamp, timestamp_size);
+        if (test.kind == TestDefinition::Kind::NtpExtendedGnssLoss)
+            return run_ntp_extended_loss(test, profile, timestamp, timestamp_size);
         const symmetric_key_t &key = profile.key;
         if (test.kind == TestDefinition::Kind::Auth || test.kind == TestDefinition::Kind::AuthInterleaved)
             return ntp_authenticated_exchange(test.family, test.kind == TestDefinition::Kind::AuthInterleaved,
@@ -3124,7 +4112,7 @@ namespace
     {
         const auto &test = Tests[index];
         const bool ptp = is_ptp_test(test);
-        if (!compatible_with_firmware_mode(test, request.metadata.mode) ||
+        if (!compatible_with_timeserver_mode(test, request.metadata.mode) ||
             !configured_ptp_udp_test(test, request.udp_ipv4_configured, request.udp_ipv6_configured))
             return false;
         const bool ntp = test.kind != TestDefinition::Kind::Ping && !ptp;
@@ -3161,9 +4149,10 @@ namespace
             // All workers from the preceding test have joined before cancellation is reset.
             s_stop_tests_requested.store(s_stop_run_requested.load());
             s_active_test = index;
-            std::snprintf(s_progress, sizeof(s_progress), "%s", Tests[index].name);
+            std::snprintf(s_progress, sizeof(s_progress), "%s%s", Tests[index].name, test_assistance_suffix(Tests[index]));
             xSemaphoreGive(s_state_mutex);
             TestStatus status = TestStatus::CouldNotRun;
+            bool test_started = false;
             if (timestamp)
             {
                 std::snprintf(timestamp.get(), ResultDetailSize, "n/a");
@@ -3177,6 +4166,17 @@ namespace
                     xSemaphoreTake(s_state_mutex, portMAX_DELAY);
                     s_results[index].status = TestStatus::Running;
                     xSemaphoreGive(s_state_mutex);
+                    test_started = true;
+
+                    /*
+                    ESP_LOGI(Tag, "Test %u starting (heap free: internal=%u largest=%u, PSRAM=%u)", Tests[index].number,
+                             static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
+                             static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
+                             static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)));
+                    */
+
+                    ESP_LOGI(Tag, "Test %u starting", Tests[index].number);
+
                     status = run_test(index, metadata, timestamp.get(), ResultDetailSize);
                     if (s_stop_run_requested.load() && status != TestStatus::Skipped)
                     {
@@ -3187,15 +4187,20 @@ namespace
             }
             const char *details = timestamp ? timestamp.get() : "Insufficient memory for test output; not run.";
             const size_t capacity = std::strlen(details) + 512;
-            std::unique_ptr<char[]> stored(new (std::nothrow) char[capacity]);
+            std::unique_ptr<char[], FreeDeleter> stored(allocate_large_buffer(capacity));
             if (stored)
-                std::snprintf(stored.get(), capacity, "Operator firmware=%s.\n%s", firmware_mode_label(metadata.mode), details);
+                std::snprintf(stored.get(), capacity, "Operator firmware=%s.\n%s", timeserver_mode_label(metadata.mode), details);
+            const TestStatus final_status = stored ? status : TestStatus::CouldNotRun;
             xSemaphoreTake(s_state_mutex, portMAX_DELAY);
-            s_results[index].status = stored ? status : TestStatus::CouldNotRun;
+            s_results[index].status = final_status;
             s_results[index].details = std::move(stored);
             std::snprintf(s_results[index].timestamp, sizeof(s_results[index].timestamp), "%s",
                           s_results[index].details ? "See detailed evidence" : "Insufficient memory to retain evidence; not a pass.");
             xSemaphoreGive(s_state_mutex);
+            if (test_started)
+                ESP_LOGI(Tag, "Test %u completed - status: %s", Tests[index].number,
+                         final_status == TestStatus::Pass ? "passed" : final_status == TestStatus::Fail ? "failed"
+                                                                                                        : status_text(final_status));
             if (!s_stop_run_requested.load())
                 vTaskDelay(pdMS_TO_TICKS(100));
         }
@@ -3222,7 +4227,7 @@ namespace
         for (size_t test_index = 0; test_index < Tests.size(); ++test_index)
             available = available || (test_selected(selection, test_index) && valid_profile(s_profile));
         bool expected = false;
-        const bool started = !s_ote_in_progress && available && metadata.mode == s_profile.firmware_mode &&
+        const bool started = !s_ote_in_progress && available && metadata.mode == s_profile.timeserver_mode &&
                              s_tests_running.compare_exchange_strong(expected, true);
         if (started)
         {
@@ -3252,7 +4257,9 @@ namespace
             xSemaphoreGive(s_state_mutex);
             return false;
         }
-        if (xTaskCreate(test_task, "protocol_tests", 16384, request, 5, nullptr) != pdPASS)
+        // PTP service/recovery windows keep ~5 KB frames (Pair/Packet buffers) and signed sends
+        // nest PSA HMAC beneath them; 16 KB overflowed during foreign-candidate tests.
+        if (xTaskCreate(test_task, "protocol_tests", 32768, request, 5, nullptr) != pdPASS)
         {
             delete request;
             xSemaphoreTake(s_state_mutex, portMAX_DELAY);
@@ -3390,15 +4397,17 @@ namespace
             format_optional_u16(entry.ptp_key.key_id, ptp_key_id);
             const int written = std::snprintf(target_options.get() + options_cursor, TargetOptionsBufferSize - options_cursor,
                                               "<button class=\"target-option\" type=\"button\" role=\"option\" data-ipv4=\"%s\" data-ipv6=\"%s\" "
-                                              "data-ipv4-port=\"%s\" data-ipv6-port=\"%s\" data-key-id=\"%s\" data-key-value=\"%s\" data-stress=\"%s\" "
-                                              "data-ptp-mac=\"%s\" data-ptp-domain=\"%u\" data-ptp-key-id=\"%s\" data-ptp-key-value=\"%s\" "
-                                              "data-ptp-udp-ipv4=\"%s\" data-ptp-udp-ipv6=\"%s\" data-ptp-udp-domain=\"%u\" data-ptp-udp-withdrawal=\"%lu\" "
+                                              "data-ipv4-port=\"%s\" data-ipv6-port=\"%s\" data-key-id=\"%s\" data-key-value=\"%s\" data-ntp-holdover=\"%lu\" data-stress=\"%s\" "
+                                              "data-ptp-mac=\"%s\" data-ptp-domain=\"%u\" data-ptp-key-id=\"%s\" data-ptp-key-value=\"%s\" data-ptp-l2-holdover=\"%lu\" "
+                                              "data-ptp-udp-ipv4=\"%s\" data-ptp-udp-ipv6=\"%s\" data-ptp-udp-domain=\"%u\" data-ptp-udp-withdrawal=\"%lu\" data-ptp-l3-udp-holdover=\"%lu\" "
                                               "data-firmware-mode=\"%s\">%s</button>",
                                               entry.ipv4, entry.ipv6, ipv4_port, ipv6_port, key_id, entry.key.key_value,
-                                              entry.stress_tests ? "1" : "0", entry.ptp_mac, entry.ptp_domain,
-                                              ptp_key_id, entry.ptp_key.key_value, entry.ptp_udp_ipv4, entry.ptp_udp_ipv6,
+                                              static_cast<unsigned long>(entry.ntp_holdover_seconds), entry.stress_tests ? "1" : "0", entry.ptp_mac, entry.ptp_domain,
+                                              ptp_key_id, entry.ptp_key.key_value, static_cast<unsigned long>(entry.ptp_l2_holdover_seconds),
+                                              entry.ptp_udp_ipv4, entry.ptp_udp_ipv6,
                                               static_cast<unsigned>(entry.ptp_udp_domain), static_cast<unsigned long>(entry.ptp_udp_withdrawal_ms),
-                                              firmware_mode_text(entry.firmware_mode), escaped_target);
+                                              static_cast<unsigned long>(entry.ptp_l3_udp_holdover_seconds),
+                                              timeserver_mode_text(entry.timeserver_mode), escaped_target);
             if (written < 0 || static_cast<size_t>(written) >= TargetOptionsBufferSize - options_cursor)
             {
                 xSemaphoreGive(s_state_mutex);
@@ -3424,35 +4433,46 @@ namespace
         const int length = std::snprintf(page.get(), PageBufferSize,
                                          R"HTML(<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>ESP32 Time Server Tester</title>
 <style>body{font-family:Arial,sans-serif;margin:20px}h1{color:#0665b5;font-size:1.5em}hr{border:0;border-top:1px solid #999}label{margin:.5em 0}input{width:22em}input[type="checkbox"]{width:auto}input[type="number"]{height:1.5em;width:7em}#key-value,.key-visibility,#target-toggle{box-sizing:border-box;height:2em;vertical-align:middle}.key-visibility,#target-toggle{width:2em;padding:0;display:inline-flex;align-items:center;justify-content:center}.key-visibility svg,#target-toggle svg{width:1.35em;height:1.35em}button{margin:.25em;padding:.4em .7em}table{border-collapse:collapse;width:100%%;max-width:1000px;margin-top:.5em}th,td{border:1px solid #bbb;padding:.4em;text-align:left}.disabled{color:#777}.result{color:#000}.result.pass{color:#008000}.result.fail{color:#c00}footer{margin-top:1em}.target-combobox{display:inline-block;position:relative}.target-combobox input{width:22em}.target-combobox button{margin-left:.15em}.target-combobox>span{position:absolute;z-index:1;left:0;top:100%%;width:calc(100%% - 2.7em);max-height:12em;overflow-y:auto;background:#fff;border:1px solid #999}.target-option{display:block;width:100%%;margin:0;border:0;border-radius:0;text-align:left;background:#fff}.target-option:hover,.target-option.selected{background:#d9ecff}.settings-top{display:table;border-spacing:0}.settings-top .row{display:table-row}.settings-top .setting-label,.settings-top .setting-control{display:table-cell}.settings-top .setting-label{padding-right:.28em}.settings-top .row+.row .setting-label,.settings-top .row+.row .setting-control{padding-top:1em}.settings-grid{display:grid;grid-template-columns:minmax(0,34em) minmax(0,34em);gap:.8em 1.5em;max-width:72em;margin:1em 0}.settings-grid label{display:flex;align-items:center;gap:.5em;margin:0}.settings-grid label>span:first-child{min-width:10em}.settings-grid input:not([type="checkbox"]){min-width:0;flex:1}.settings-grid input[type="number"]{max-width:8em}.key-entry{display:flex;align-items:center;flex:1;min-width:0}.key-entry input{width:100%%}@media(max-width:780px){.settings-grid{grid-template-columns:1fr}}h1{display:flex;align-items:center;justify-content:space-between}.ip-leds{display:inline-flex;gap:.5em}.ip-led{width:1em;height:1em;border-radius:50%%;background:#0000ff;border:1px solid #555;display:inline-block}</style>
-<style>.settings-grid label.key-label>span:first-child{min-width:13em}.key-entry input{box-sizing:border-box;height:2em;vertical-align:middle}.stress-row,.settings-actions{grid-column:1 / -1}@media(max-width:780px){.settings-grid{grid-template-columns:minmax(0,1fr)}}</style>
+<style>.settings-grid label.key-label>span:first-child{min-width:13em}.key-entry input{box-sizing:border-box;height:2em;vertical-align:middle}.holdover-row,.stress-row,.settings-actions{grid-column:1 / -1}@media(max-width:780px){.settings-grid{grid-template-columns:minmax(0,1fr)}}</style>
+<style>.settings-groups{max-width:72em;margin:1em 0}.settings-groups fieldset{min-width:0;margin:0 0 1em;padding:.8em;border:1px solid #bbb}.settings-groups legend{padding:0 .3em}.settings-groups .settings-grid{margin:.5em 0}.tests-table th:nth-child(2),.tests-table td:nth-child(2){width:13em;min-width:11em;overflow-wrap:anywhere}@media(max-width:780px){.tests-table th:nth-child(2),.tests-table td:nth-child(2){min-width:0}}@media(max-width:380px){.settings-grid label.key-label>span:first-child{min-width:10em;max-width:10em}}</style>
 <style>h1{flex-wrap:wrap;gap:.25em .75em}.header-status{display:inline-flex;align-items:center;justify-content:flex-end;gap:.5em;margin-left:auto}.physical-led-control{display:inline-flex;align-items:center;margin:0;font-weight:normal;cursor:pointer}.physical-led-control[hidden]{display:none}.physical-led-target{position:relative;display:inline-flex;align-items:center;justify-content:center;width:36px;height:44px;flex:none}.physical-led-target input{position:absolute;inset:0;width:100%%;height:100%%;margin:0;opacity:0;cursor:pointer;z-index:1}.physical-led-track{position:relative;width:1.1em;height:calc(.5em + 1px);border-radius:1em;background:#ddd}.physical-led-track::after{content:"";position:absolute;top:2px;left:2px;height:calc(100%% - 4px);aspect-ratio:1;border-radius:50%%;background:#fff}.physical-led-target input:checked+.physical-led-track{background:#48cc00}.physical-led-target input:checked+.physical-led-track::after{left:calc(100%% - 2px);transform:translateX(-100%%)}.physical-led-target input:focus-visible+.physical-led-track{outline:2px solid #0665b5;outline-offset:3px}.physical-led-target input:disabled{cursor:wait}.ip-leds{align-items:center}</style>
+<style>.relay-check-row{white-space:nowrap;overflow-x:auto}</style>
 </head><body><h1>ESP32TimeServerTester<span class="header-status"><label id="physical-leds-control" class="physical-led-control" for="physical-leds" title="Physical LED indicators" %s><span class="physical-led-target"><input id="physical-leds" type="checkbox" role="switch" aria-label="Physical LED indicators" title="Physical LED indicators" %s %s><span class="physical-led-track" aria-hidden="true"></span></span></label><span class="ip-leds"><span id="led-ipv4" class="ip-led" title="IPv4"></span><span id="led-ipv6" class="ip-led" title="IPv6"></span></span></span></h1><hr><h2>Settings</h2>
 <form id="settings-form" method="post" action="/settings">
 <input type="hidden" name="client_time" id="client-time">
 <div class="settings-top">
 <div class="row">
-<label class="setting-label" for="target">Target time server:</label><span class="setting-control"><span class="target-combobox"><input id="target" type="text" role="combobox" aria-controls="target-menu" aria-expanded="false" name="target" minlength="1" maxlength="40" value="%s" placeholder="Target name" autocomplete="off" required><button id="target-toggle" type="button" aria-label="Show saved target profiles"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></button><span id="target-menu" role="listbox" hidden>%s</span></span></span>
+<label class="setting-label" for="target">Test suite name:</label><span class="setting-control"><span class="target-combobox"><input id="target" type="text" role="combobox" aria-controls="target-menu" aria-expanded="false" name="target" minlength="1" maxlength="40" value="%s" placeholder="Target name" autocomplete="off" required><button id="target-toggle" type="button" aria-label="Show saved target profiles"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></button><span id="target-menu" role="listbox" hidden>%s</span></span></span>
 </div>
 <div class="row">
-<label class="setting-label" for="firmware-mode">Firmware mode:</label><span class="setting-control"><select id="firmware-mode" name="firmware_mode"><option value="Unknown" %s>unknown</option><option value="NtpOnly" %s>NTP only</option><option value="PtpOnly" %s>PTP L2 only</option><option value="PtpL3Only" %s>PTP L3 UDP only</option><option value="Combined" %s>NTP + PTP L2</option><option value="NtpPtpL3" %s>NTP + PTP L3 UDP</option><option value="PtpL2PtpL3" %s>PTP L2 + PTP L3 UDP</option><option value="NtpPtpL2PtpL3" %s>NTP + PTP L2 + PTP L3 UDP</option></select></span>
+<label class="setting-label" for="firmware-mode">Time Sever mode:</label><span class="setting-control"><select id="firmware-mode" name="timeserver_mode"><option value="Unknown" %s>unknown</option><option value="NtpOnly" %s>NTP only</option><option value="PtpOnly" %s>PTP L2 only</option><option value="PtpL3Only" %s>PTP L3 UDP only</option><option value="Combined" %s>NTP + PTP L2</option><option value="NtpPtpL3" %s>NTP + PTP L3 UDP</option><option value="PtpL2PtpL3" %s>PTP L2 + PTP L3 UDP</option><option value="NtpPtpL2PtpL3" %s>NTP + PTP L2 + PTP L3 UDP</option></select></span>
 </div>
 </div>
-<div class="settings-grid">
-<label><span>NTP IPv4 address:</span><input id="ipv4" name="ipv4" maxlength="15" pattern="[0-9.]*" title="Enter an IPv4 address containing only digits and periods" value="%s" placeholder="Optional IPv4 address" inputmode="decimal" autocomplete="off"></label>
-<label><span>NTP IPv4 Port:</span><input id="ipv4-ntp-port" name="ipv4_ntp_port" type="number" min="1" max="65535" step="1" value="%s"></label>
-<label><span>NTP IPv6 address:</span><input id="ipv6" name="ipv6" maxlength="45" pattern="[0-9A-Fa-f:]*" title="Enter an IPv6 address containing only hexadecimal digits and colons" value="%s" placeholder="Optional IPv6 address" autocomplete="off"></label>
-<label><span>NTP IPv6 Port:</span><input id="ipv6-ntp-port" name="ipv6_ntp_port" type="number" min="1" max="65535" step="1" value="%s"></label>
+<div class="settings-groups">
+<fieldset><legend>NTP</legend><div class="settings-grid">
+<label><span>IPv4 address:</span><input id="ipv4" name="ipv4" maxlength="15" pattern="[0-9.]*" title="Enter an IPv4 address containing only digits and periods" value="%s" placeholder="Optional IPv4 address" inputmode="decimal" autocomplete="off"></label>
+<label><span>IPv4 Port:</span><input id="ipv4-ntp-port" name="ipv4_ntp_port" type="number" min="1" max="65535" step="1" value="%s"></label>
+<label><span>IPv6 address:</span><input id="ipv6" name="ipv6" maxlength="45" pattern="[0-9A-Fa-f:]*" title="Enter an IPv6 address containing only hexadecimal digits and colons" value="%s" placeholder="Optional IPv6 address" autocomplete="off"></label>
+<label><span>IPv6 Port:</span><input id="ipv6-ntp-port" name="ipv6_ntp_port" type="number" min="1" max="65535" step="1" value="%s"></label>
 <label class="key-label"><span>NTPv4 symmetric-key id:</span><input id="key-id" name="key_id" type="number" min="1" max="65535" step="1" value="%s"></label>
 <label class="key-label"><span>NTPv4 symmetric-key value:</span><span class="key-entry"><input id="key-value" name="key_value" type="password" maxlength="32" pattern="[A-Za-z0-9]{32}" value="%s" autocomplete="off" spellcheck="false"><button class="key-visibility" type="button" id="toggle-key" aria-label="Show symmetric-key value" aria-pressed="false"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M2 12C6 3 18 3 22 12C18 21 6 21 2 12Z"/><circle cx="12" cy="12" r="3"/><path id="key-hidden" d="M3 21 21 3"/></svg></button></span></label>
+<label class="key-label holdover-row"><span>Holdover (seconds):</span><input id="ntp-holdover" name="ntp_holdover" type="number" min="0" max="3600" step="1" value="%lu" required></label>
 <div class="row stress-row"><label><input type="checkbox" id="stress-tests" name="stress_tests" value="1" %s> Enable IPv4 and IPv6 NTPv4 Standard mini saturated stress tests ( %s NTP requests each )</label></div>
-<label><span>PTP L2 master MAC:</span><input id="ptp-mac" name="ptp_mac" maxlength="17" pattern="([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}" value="%s" placeholder="Optional master Ethernet MAC" autocomplete="off"></label>
-<label><span>PTP L2 domain:</span><input id="ptp-domain" name="ptp_domain" type="number" min="0" max="255" step="1" value="%u" required></label>
-<label class="key-label"><span>PTP L2 symmetric-key id:</span><input id="ptp-key-id" name="ptp_key_id" type="number" min="1" max="65535" step="1" value="%s"></label>
-<label class="key-label"><span>PTP L2 symmetric-key value:</span><span class="key-entry"><input id="ptp-key-value" name="ptp_key_value" type="password" maxlength="32" pattern="[A-Za-z0-9]{32}" value="%s" autocomplete="off" spellcheck="false"><button class="key-visibility" type="button" id="toggle-ptp-key" aria-label="Show PTP L2 symmetric-key value" aria-pressed="false"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M2 12C6 3 18 3 22 12C18 21 6 21 2 12Z"/><circle cx="12" cy="12" r="3"/><path id="ptp-key-hidden" d="M3 21 21 3"/></svg></button></span></label>
-<label class="key-label"><span>PTP L3 UDP IPv4 master:</span><input id="ptp-udp-ipv4" name="ptp_udp_ipv4" maxlength="15" pattern="[0-9.]*" value="%s" placeholder="Blank disables IPv4 PTP L3 UDP" autocomplete="off"></label>
-<label class="key-label"><span>PTP L3 UDP IPv6 master:</span><input id="ptp-udp-ipv6" name="ptp_udp_ipv6" maxlength="45" pattern="[0-9A-Fa-f:]*" value="%s" placeholder="Master link-local IPv6; blank disables" autocomplete="off"></label>
-<label class="key-label"><span>PTP L3 UDP domain:</span><input id="ptp-udp-domain" name="ptp_udp_domain" type="number" min="0" max="255" step="1" value="%u" required></label>
-<label class="key-label"><span>PTP L3 UDP withdrawal ms:</span><input id="ptp-udp-withdrawal" name="ptp_udp_withdrawal" type="number" min="1000" max="60000" step="1" value="%lu" required></label>
+</div></fieldset>
+<fieldset><legend>PTP L2</legend><div class="settings-grid">
+<label><span>Master MAC:</span><input id="ptp-mac" name="ptp_mac" maxlength="17" pattern="([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}" value="%s" placeholder="Optional master Ethernet MAC" autocomplete="off"></label>
+<label><span>Domain:</span><input id="ptp-domain" name="ptp_domain" type="number" min="0" max="255" step="1" value="%u" required></label>
+<label class="key-label"><span>Symmetric-key id:</span><input id="ptp-key-id" name="ptp_key_id" type="number" min="1" max="65535" step="1" value="%s"></label>
+<label class="key-label"><span>Symmetric-key value:</span><span class="key-entry"><input id="ptp-key-value" name="ptp_key_value" type="password" maxlength="32" pattern="[A-Za-z0-9]{32}" value="%s" autocomplete="off" spellcheck="false"><button class="key-visibility" type="button" id="toggle-ptp-key" aria-label="Show PTP L2 symmetric-key value" aria-pressed="false"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M2 12C6 3 18 3 22 12C18 21 6 21 2 12Z"/><circle cx="12" cy="12" r="3"/><path id="ptp-key-hidden" d="M3 21 21 3"/></svg></button></span></label>
+<label class="key-label holdover-row"><span>Holdover (seconds):</span><input id="ptp-l2-holdover" name="ptp_l2_holdover" type="number" min="0" max="3600" step="1" value="%lu" required></label>
+</div></fieldset>
+<fieldset><legend>PTP L3 UDP Multicast</legend><div class="settings-grid">
+<label class="key-label"><span>IPv4 master:</span><input id="ptp-udp-ipv4" name="ptp_udp_ipv4" maxlength="15" pattern="[0-9.]*" value="%s" placeholder="Blank disables IPv4 PTP L3 UDP" autocomplete="off"></label>
+<label class="key-label"><span>IPv6 master:</span><input id="ptp-udp-ipv6" name="ptp_udp_ipv6" maxlength="45" pattern="[0-9A-Fa-f:]*" value="%s" placeholder="Master link-local IPv6; blank disables" autocomplete="off"></label>
+<label class="key-label"><span>Domain:</span><input id="ptp-udp-domain" name="ptp_udp_domain" type="number" min="0" max="255" step="1" value="%u" required></label>
+<label class="key-label"><span>Withdrawal ms:</span><input id="ptp-udp-withdrawal" name="ptp_udp_withdrawal" type="number" min="1000" max="60000" step="1" value="%lu" required></label>
+<label class="key-label holdover-row"><span>Holdover (seconds):</span><input id="ptp-l3-udp-holdover" name="ptp_l3_udp_holdover" type="number" min="0" max="3600" step="1" value="%lu" required></label>
+</div></fieldset>
 <div class="settings-actions">
 <button id="save-settings" type="submit" disabled>Save changes</button>
 <button id="cancel-settings" type="button" disabled>Cancel changes</button>
@@ -3462,28 +4482,24 @@ namespace
 </div>
 </div>
 </form>
-<dialog id="rename-dialog"><form id="rename-form"><label>Target time server: <input id="new-target-name" type="text" minlength="1" maxlength="40" required></label><div><button type="submit">Change</button><button type="button" id="cancel-rename">Cancel</button></div></form></dialog>
-<hr><h2>Tests</h2><button class="test-run" onclick="run('all')" disabled>Run all tests</button><button class="test-run" onclick="run('ping')" disabled>Run ping tests</button><button class="test-run" onclick="run('ntp')" disabled>Run all NTP tests</button>
+<dialog id="rename-dialog"><form id="rename-form"><label>Test suite name: <input id="new-target-name" type="text" minlength="1" maxlength="40" required></label><div><button type="submit">Change</button><button type="button" id="cancel-rename">Cancel</button></div></form></dialog>
+<hr><h2>Tests</h2>%s<button class="test-run" onclick="run('all')" disabled>Run all tests</button><button class="test-run" onclick="run('ping')" disabled>Run ping tests</button><button class="test-run" onclick="run('ntp')" disabled>Run all NTP tests</button>
 <button class="test-run" onclick="run('ipv4')" disabled>Run all NTP tests over IPv4</button><button class="test-run" onclick="run('ipv6')" disabled>Run all NTP tests over IPv6</button>
 <button class="test-run" onclick="run('ptp-l2')" disabled>Run all PTP L2 tests</button>
-<button class="test-run" onclick="run('ptp-auto')" disabled>Run PTP L2 tests not needing operator assistance</button>
-<button class="test-run" onclick="run('ptp-assist')" disabled>Run PTP L2 tests needing operator assistance</button>
+<button class="test-run" onclick="run('ptp-auto')" disabled>Run unassisted PTP L2 tests</button>
+<button class="test-run" onclick="run('ptp-assist')" disabled>Run assisted PTP L2 tests</button>
 <button class="test-run" onclick="run('ptp-l3')" disabled>Run all PTP L3 UDP tests</button>
-<button class="test-run" onclick="run('ptp-l3-auto')" disabled>Run PTP L3 UDP tests not needing operator assistance</button>
-<button class="test-run" onclick="run('ptp-l3-assist')" disabled>Run PTP L3 UDP tests needing operator assistance</button>
+<button class="test-run" onclick="run('ptp-l3-auto')" disabled>Run unassisted PTP L3 UDP tests</button>
+<button class="test-run" onclick="run('ptp-l3-assist')" disabled>Run assisted PTP L3 UDP tests</button>
 <button class="test-run" onclick="run('ptp')" disabled>Run all PTP tests</button>
 <button id="stop-tests" onclick="stopTests()" disabled>Stop tests</button><br>
-<p>%s</p>
-<fieldset id="run-metadata"><legend>Device Under Test (DUT) policy metadata</legend>
-<p id="ptp-policy">Loading non-secret DUT policy metadata...</p>
-<p id="ptp-preflight">Selected PTP target/observed identity preflight...</p>
-<p>Settings opt-ins still apply. Unknown permits normal positive tests; combined-load tests require an explicitly declared NTP and corresponding PTP transport. Leave an L3 UDP master address blank to disable that family. The IPv6 master address is normally its Ethernet link-local address. L3 UDP uses no PTP symmetric key. Missing prerequisites or unacknowledged phases are not passes.</p></fieldset>
-<p id="test-progress" role="status">Idle</p>
+<p id="test-progress" role="status">No tests are currently running</p>
 <div id="operator-phase" hidden><strong>Operator action required:</strong><p id="phase-prompt"></p><button id="ack-phase" onclick="acknowledgePhase()">I performed and verified this action</button><button id="skip-phase" onclick="skipPhase()">Skip this test</button></div>
 <button id="clear-results" onclick="clearResults()" disabled>Clear all test results</button>
-<table><thead><tr><th>Test</th><th>Result</th><th>Reported date/time or PTP diagnostic</th></tr></thead><tbody id="tests"></tbody></table>
+<table class="tests-table"><thead><tr><th>Test</th><th>Result</th></tr></thead><tbody id="tests"></tbody></table>
 <hr><h2>Download</h2><a href="/report" id="download-link"><button id="download-button" disabled>Download report</button></a><hr>
 <pre>%s v%s
+Built: %s %s
 
 MAC address:      <span id="network-mac">%s</span>
 IPv4 address:     <span id="network-ipv4">%s</span>
@@ -3500,7 +4516,7 @@ wireKeyVisibility('key-value','toggle-key','key-hidden','symmetric-key value');
 wireKeyVisibility('ptp-key-value','toggle-ptp-key','ptp-key-hidden','PTP L2 symmetric-key value');
 const settingsForm=document.getElementById('settings-form'),settingsInputs=Array.from(settingsForm.querySelectorAll('input:not([type="hidden"]),select')),targetField=document.getElementById('target');
 const targetMenu=document.getElementById('target-menu'),targetToggle=document.getElementById('target-toggle');
-const profileFields={firmwareMode:document.getElementById('firmware-mode'),ipv4:document.getElementById('ipv4'),ipv6:document.getElementById('ipv6'),ipv4Port:document.getElementById('ipv4-ntp-port'),ipv6Port:document.getElementById('ipv6-ntp-port'),keyId:document.getElementById('key-id'),keyValue:document.getElementById('key-value'),stress:document.getElementById('stress-tests'),ptpMac:document.getElementById('ptp-mac'),ptpDomain:document.getElementById('ptp-domain'),ptpKeyId:document.getElementById('ptp-key-id'),ptpKeyValue:document.getElementById('ptp-key-value'),ptpUdpIpv4:document.getElementById('ptp-udp-ipv4'),ptpUdpIpv6:document.getElementById('ptp-udp-ipv6'),ptpUdpDomain:document.getElementById('ptp-udp-domain'),ptpUdpWithdrawal:document.getElementById('ptp-udp-withdrawal')};
+const profileFields={firmwareMode:document.getElementById('firmware-mode'),ipv4:document.getElementById('ipv4'),ipv6:document.getElementById('ipv6'),ipv4Port:document.getElementById('ipv4-ntp-port'),ipv6Port:document.getElementById('ipv6-ntp-port'),keyId:document.getElementById('key-id'),keyValue:document.getElementById('key-value'),ntpHoldover:document.getElementById('ntp-holdover'),stress:document.getElementById('stress-tests'),ptpMac:document.getElementById('ptp-mac'),ptpDomain:document.getElementById('ptp-domain'),ptpKeyId:document.getElementById('ptp-key-id'),ptpKeyValue:document.getElementById('ptp-key-value'),ptpL2Holdover:document.getElementById('ptp-l2-holdover'),ptpUdpIpv4:document.getElementById('ptp-udp-ipv4'),ptpUdpIpv6:document.getElementById('ptp-udp-ipv6'),ptpUdpDomain:document.getElementById('ptp-udp-domain'),ptpUdpWithdrawal:document.getElementById('ptp-udp-withdrawal'),ptpL3UdpHoldover:document.getElementById('ptp-l3-udp-holdover')};
 let selectedTargetOption=null;
 function savedOption(){return Array.from(targetMenu.querySelectorAll('.target-option')).find(option=>option.textContent===targetField.value)}
 function loadProfile(option){
@@ -3512,15 +4528,18 @@ function loadProfile(option){
     profileFields.ipv6Port.value=data?data.ipv6Port||'':String(%u);
     profileFields.keyId.value=data?.keyId||'';
     profileFields.keyValue.value=data?.keyValue||'';
+    profileFields.ntpHoldover.value=data?.ntpHoldover??String(%lu);
     profileFields.stress.checked=data?.stress==='1';
     profileFields.ptpMac.value=data?.ptpMac||'';
     profileFields.ptpDomain.value=data?.ptpDomain??String(%u);
     profileFields.ptpKeyId.value=data?.ptpKeyId||'';
     profileFields.ptpKeyValue.value=data?.ptpKeyValue||'';
+    profileFields.ptpL2Holdover.value=data?.ptpL2Holdover??String(%lu);
     profileFields.ptpUdpIpv4.value=data?.ptpUdpIpv4||'';
     profileFields.ptpUdpIpv6.value=data?.ptpUdpIpv6||'';
     profileFields.ptpUdpDomain.value=data?.ptpUdpDomain??String(%u);
     profileFields.ptpUdpWithdrawal.value=data?.ptpUdpWithdrawal??String(%lu);
+    profileFields.ptpL3UdpHoldover.value=data?.ptpL3UdpHoldover??String(%lu);
     updateSaveButton();
 }
 async function selectTarget(option){
@@ -3529,7 +4548,7 @@ async function selectTarget(option){
     markTargetOption(null);
     if(option.textContent===targetField.value&&document.getElementById('save-settings').disabled)return;
     if(!document.getElementById('save-settings').disabled){
-        if(confirm('You have unsaved changes to the current target time server.\n\nOK = keep (save) the changes\nCancel = discard the changes')){
+        if(confirm('You have unsaved changes to the current test suite name.\n\nOK = keep (save) the changes\nCancel = discard the changes')){
             if(!settingsForm.reportValidity())return;
             document.getElementById('client-time').value=clientTime();
             try{
@@ -3539,7 +4558,7 @@ async function selectTarget(option){
         }
     }
     const data=option.dataset;
-    const body=new URLSearchParams({target:option.textContent,firmware_mode:data.firmwareMode||'Unknown',ipv4:data.ipv4||'',ipv6:data.ipv6||'',ipv4_ntp_port:data.ipv4Port||'',ipv6_ntp_port:data.ipv6Port||'',key_id:data.keyId||'',key_value:data.keyValue||'',ptp_mac:data.ptpMac||'',ptp_domain:data.ptpDomain??String(%u),ptp_key_id:data.ptpKeyId||'',ptp_key_value:data.ptpKeyValue||'',ptp_udp_ipv4:data.ptpUdpIpv4||'',ptp_udp_ipv6:data.ptpUdpIpv6||'',ptp_udp_domain:data.ptpUdpDomain??String(%u),ptp_udp_withdrawal:data.ptpUdpWithdrawal??String(%lu),client_time:clientTime()});
+    const body=new URLSearchParams({target:option.textContent,timeserver_mode:data.firmwareMode||'Unknown',ipv4:data.ipv4||'',ipv6:data.ipv6||'',ipv4_ntp_port:data.ipv4Port||'',ipv6_ntp_port:data.ipv6Port||'',key_id:data.keyId||'',key_value:data.keyValue||'',ntp_holdover:data.ntpHoldover??String(%lu),ptp_mac:data.ptpMac||'',ptp_domain:data.ptpDomain??String(%u),ptp_key_id:data.ptpKeyId||'',ptp_key_value:data.ptpKeyValue||'',ptp_l2_holdover:data.ptpL2Holdover??String(%lu),ptp_udp_ipv4:data.ptpUdpIpv4||'',ptp_udp_ipv6:data.ptpUdpIpv6||'',ptp_udp_domain:data.ptpUdpDomain??String(%u),ptp_udp_withdrawal:data.ptpUdpWithdrawal??String(%lu),ptp_l3_udp_holdover:data.ptpL3UdpHoldover??String(%lu),client_time:clientTime()});
     if(data.stress==='1')body.set('stress_tests','1');
     try{
         const response=await fetch('/settings',{method:'POST',body});
@@ -3648,23 +4667,21 @@ function renderStatus(j){
     document.getElementById('network-lla').textContent=j.network.lla;
     document.getElementById('network-ula').textContent=j.network.ula;
     document.getElementById('network-gua').textContent=j.network.gua;
-    document.getElementById('ptp-policy').textContent=j.ptp_policy;
-    document.getElementById('ptp-preflight').textContent=j.ptp_preflight;
     const ready=j.target_valid&&document.getElementById('save-settings').disabled;
     const modeAllows=test=>test.compatible;
     const available=filter=>j.tests.some(test=>test.enabled&&modeAllows(test)&&filter(test));
     const groups=[()=>true,test=>!test.ntp&&!test.ptp,test=>test.ntp,test=>test.ntp&&test.family===4,test=>test.ntp&&test.family===6,test=>test.ptpL2,test=>test.ptpL2&&!test.assisted,test=>test.ptpL2&&test.assisted,test=>test.ptpL3,test=>test.ptpL3&&!test.assisted,test=>test.ptpL3&&test.assisted,test=>test.ptp];
-    document.querySelectorAll('.test-run').forEach((button,index)=>button.disabled=!ready||j.running||!available(groups[index]));
+    document.querySelectorAll('.test-run').forEach((button,index)=>button.disabled=!ready||j.running||relayCheckPending||!available(groups[index]));
+    document.querySelectorAll('.relay-check').forEach(button=>button.disabled=j.running||relayCheckPending);
     document.getElementById('delete-target').disabled=!savedOption()||j.running;
     const hasResults=j.tests.some(t=>t.status!=='Not yet run');
     document.getElementById('stop-tests').disabled=!j.running;
     document.getElementById('clear-results').disabled=j.running||!hasResults;
     document.getElementById('download-button').disabled=!hasResults;
     document.getElementById('download-link').style.pointerEvents=hasResults?'':'none';
-    document.getElementById('run-metadata').disabled=j.running;
     document.getElementById('firmware-mode').disabled=j.running;
     const activeTest=j.tests.find(test=>test.id===j.active_test);
-    document.getElementById('test-progress').textContent=(activeTest?'Test '+activeTest.number+': ':'')+j.progress;
+    document.getElementById('test-progress').textContent=j.running&&activeTest?'Currently running test: Test '+activeTest.number+' - '+activeTest.name:'No tests are currently running';
     document.getElementById('operator-phase').hidden=!j.phase_waiting||!j.running;
     document.getElementById('phase-prompt').textContent=j.phase_prompt;
     document.getElementById('ack-phase').disabled=!j.phase_waiting||!j.running;
@@ -3677,7 +4694,6 @@ function renderStatus(j){
         const result=row.insertCell(),button=document.createElement('button');
         button.textContent='Run';button.disabled=!enabled||!ready||j.running;button.onclick=()=>run('test-'+t.id);result.append(button);
         const label=document.createElement('span');label.className='result '+(t.status==='Pass'?'pass':t.status==='Fail'?'fail':'');label.textContent=t.status;result.append(label);
-        const detail=row.insertCell();detail.style.whiteSpace='pre-wrap';detail.style.overflowWrap='anywhere';detail.textContent=t.time;
         return row;
     });
     document.getElementById('tests').replaceChildren(...rows);
@@ -3746,12 +4762,23 @@ async function refresh(){
         statusRequestPending=false;
     }
 }
+let relayCheckPending=false;
+async function checkRelay(button,relay){
+    if(relayCheckPending||currentStatus?.running)return;
+    relayCheckPending=true;
+    document.querySelectorAll('.relay-check,.test-run').forEach(control=>control.disabled=true);
+    try{
+        const response=await fetch('/relay/check',{method:'POST',body:new URLSearchParams({relay})});
+        if(!response.ok)alert(await response.text());
+    }catch(error){alert('Unable to check relay: '+error.message)}
+    finally{relayCheckPending=false;button.disabled=false;refresh()}
+}
 async function run(x){
-    if(!currentStatus?.target_valid||!document.getElementById('save-settings').disabled)return;
+    if(relayCheckPending||!currentStatus?.target_valid||!document.getElementById('save-settings').disabled)return;
     const safety=await fetch('/target-safety');
     if(await safety.text()==='external'&&!confirm('Warning: this target is a public time-server pool or resolves to an external address. Testing it may result in your address being blocked or banned. Continue only if you are authorized to test this server.'))return;
-    if(!document.getElementById('save-settings').disabled)return;
-    const body=new URLSearchParams({scope:x,firmware_mode:document.getElementById('firmware-mode').value});
+    if(relayCheckPending||!document.getElementById('save-settings').disabled)return;
+    const body=new URLSearchParams({scope:x,timeserver_mode:document.getElementById('firmware-mode').value});
     const response=await fetch('/run',{method:'POST',body});
     if(!response.ok)alert(await response.text());
     refresh();
@@ -3779,28 +4806,35 @@ refresh();setInterval(refresh,1500);
                                          physical_leds_on ? "checked" : "",
                                          WS2812_RGB_enabled ? "" : "disabled",
                                          target, target_options.get(),
-                                         profile.firmware_mode == ptp_tester::FirmwareMode::Unknown ? "selected" : "",
-                                         profile.firmware_mode == ptp_tester::FirmwareMode::NtpOnly ? "selected" : "",
-                                         profile.firmware_mode == ptp_tester::FirmwareMode::PtpOnly ? "selected" : "",
-                                         profile.firmware_mode == ptp_tester::FirmwareMode::PtpL3Only ? "selected" : "",
-                                         profile.firmware_mode == ptp_tester::FirmwareMode::Combined ? "selected" : "",
-                                         profile.firmware_mode == ptp_tester::FirmwareMode::NtpPtpL3 ? "selected" : "",
-                                         profile.firmware_mode == ptp_tester::FirmwareMode::PtpL2PtpL3 ? "selected" : "",
-                                         profile.firmware_mode == ptp_tester::FirmwareMode::NtpPtpL2PtpL3 ? "selected" : "",
+                                         profile.timeserver_mode == ptp_tester::FirmwareMode::Unknown ? "selected" : "",
+                                         profile.timeserver_mode == ptp_tester::FirmwareMode::NtpOnly ? "selected" : "",
+                                         profile.timeserver_mode == ptp_tester::FirmwareMode::PtpOnly ? "selected" : "",
+                                         profile.timeserver_mode == ptp_tester::FirmwareMode::PtpL3Only ? "selected" : "",
+                                         profile.timeserver_mode == ptp_tester::FirmwareMode::Combined ? "selected" : "",
+                                         profile.timeserver_mode == ptp_tester::FirmwareMode::NtpPtpL3 ? "selected" : "",
+                                         profile.timeserver_mode == ptp_tester::FirmwareMode::PtpL2PtpL3 ? "selected" : "",
+                                         profile.timeserver_mode == ptp_tester::FirmwareMode::NtpPtpL2PtpL3 ? "selected" : "",
                                          profile.ipv4, ipv4_port,
                                          profile.ipv6, ipv6_port, key_id, profile.key.key_value,
-                                         profile.stress_tests ? "checked" : "", stress_test_request_count,
+                                         static_cast<unsigned long>(profile.ntp_holdover_seconds), profile.stress_tests ? "checked" : "", stress_test_request_count,
                                          profile.ptp_mac, static_cast<unsigned>(profile.ptp_domain),
-                                         ptp_key_id, profile.ptp_key.key_value,
+                                         ptp_key_id, profile.ptp_key.key_value, static_cast<unsigned long>(profile.ptp_l2_holdover_seconds),
                                          profile.ptp_udp_ipv4, profile.ptp_udp_ipv6, static_cast<unsigned>(profile.ptp_udp_domain),
-                                         static_cast<unsigned long>(profile.ptp_udp_withdrawal_ms), PtpWarning,
+                                         static_cast<unsigned long>(profile.ptp_udp_withdrawal_ms),
+                                         static_cast<unsigned long>(profile.ptp_l3_udp_holdover_seconds),
+                                         AutomateAssistedTesting && ShowRelayCheckButtons
+                                             ? R"HTML(<div class="relay-check-row"><button class="relay-check" onclick="checkRelay(this,'gnss')" disabled>Check GNSS relay</button><button class="relay-check" onclick="checkRelay(this,'pps')" disabled>Check PPS relay</button><button class="relay-check" onclick="checkRelay(this,'server-link')" disabled>Check Server Link relay</button><button class="relay-check" onclick="checkRelay(this,'dut-power')" disabled>Check DUT Power relay</button></div>)HTML"
+                                             : "",
                                          get_app_metadata()->project_name, get_app_metadata()->version,
+                                         get_app_metadata()->build_date, get_app_metadata()->build_time,
                                          mac_address, ipv4_address, ipv6_lla, ipv6_ula, ipv6_gua,
                                          static_cast<unsigned>(DefaultNtpPort), static_cast<unsigned>(DefaultNtpPort),
-                                         static_cast<unsigned>(DefaultPtpDomain),
-                                         static_cast<unsigned>(DefaultPtpUdpDomain), static_cast<unsigned long>(DefaultPtpUdpWithdrawalMs),
-                                         static_cast<unsigned>(DefaultPtpDomain), static_cast<unsigned>(DefaultPtpUdpDomain),
-                                         static_cast<unsigned long>(DefaultPtpUdpWithdrawalMs));
+                                         static_cast<unsigned long>(DefaultNtpHoldoverSeconds), static_cast<unsigned>(DefaultPtpDomain),
+                                         static_cast<unsigned long>(DefaultPtpHoldoverSeconds), static_cast<unsigned>(DefaultPtpUdpDomain),
+                                         static_cast<unsigned long>(DefaultPtpUdpWithdrawalMs), static_cast<unsigned long>(DefaultPtpHoldoverSeconds),
+                                         static_cast<unsigned long>(DefaultNtpHoldoverSeconds), static_cast<unsigned>(DefaultPtpDomain),
+                                         static_cast<unsigned long>(DefaultPtpHoldoverSeconds), static_cast<unsigned>(DefaultPtpUdpDomain),
+                                         static_cast<unsigned long>(DefaultPtpUdpWithdrawalMs), static_cast<unsigned long>(DefaultPtpHoldoverSeconds));
         if (length < 0 || static_cast<size_t>(length) >= PageBufferSize)
             return httpd_resp_send_err(request, HTTPD_500_INTERNAL_SERVER_ERROR, "Page generation failed");
         httpd_resp_set_type(request, "text/html");
@@ -3995,16 +5029,19 @@ refresh();setInterval(refresh,1500);
         char ipv4_port[6]{};
         char ipv6_port[6]{};
         char key_id[6]{};
+        char ntp_holdover[5]{};
+        char ptp_l2_holdover[5]{};
+        char ptp_l3_udp_holdover[5]{};
         char ptp_key_id[6]{};
         char stress_tests[2]{};
         char client_time[24]{};
         char ptp_domain[4]{};
         char ptp_udp_domain[4]{};
         char ptp_udp_withdrawal[6]{};
-        char firmware_mode[24]{};
-        if (!form_value(body, "firmware_mode", firmware_mode, sizeof(firmware_mode)) ||
-            !parse_firmware_mode(firmware_mode, profile.firmware_mode))
-            return httpd_resp_send_err(request, HTTPD_400_BAD_REQUEST, "Unknown firmware mode value");
+        char timeserver_mode[24]{};
+        if (!form_value(body, "timeserver_mode", timeserver_mode, sizeof(timeserver_mode)) ||
+            !parse_timeserver_mode(timeserver_mode, profile.timeserver_mode))
+            return httpd_resp_send_err(request, HTTPD_400_BAD_REQUEST, "Unknown Time Sever mode value");
         if (!form_value(body, "ptp_mac", profile.ptp_mac, sizeof(profile.ptp_mac)) || !valid_ptp_mac(profile.ptp_mac) ||
             !form_value(body, "ptp_domain", ptp_domain, sizeof(ptp_domain)))
             return httpd_resp_send_err(request, HTTPD_400_BAD_REQUEST, "Enter a unicast master MAC (not this device), or leave it blank.");
@@ -4028,6 +5065,9 @@ refresh();setInterval(refresh,1500);
         if (!form_value(body, "ptp_udp_withdrawal", ptp_udp_withdrawal, sizeof(ptp_udp_withdrawal)) ||
             !required_u32(ptp_udp_withdrawal, 1000, 60000, profile.ptp_udp_withdrawal_ms))
             return httpd_resp_send_err(request, HTTPD_400_BAD_REQUEST, "PTP L3 UDP withdrawal must be between 1000 and 60000 ms.");
+        if (!form_value(body, "ptp_l3_udp_holdover", ptp_l3_udp_holdover, sizeof(ptp_l3_udp_holdover)) ||
+            !required_u32(ptp_l3_udp_holdover, 0, 3600, profile.ptp_l3_udp_holdover_seconds))
+            return httpd_resp_send_err(request, HTTPD_400_BAD_REQUEST, "PTP L3 UDP holdover period must be between 0 and 3600 seconds.");
         if (!form_target_value(body, profile.target, sizeof(profile.target)) || !valid_target_name(profile.target))
             return httpd_resp_send_err(request, HTTPD_400_BAD_REQUEST, "Target name must be 1 to 40 printable ASCII characters.");
         if (!form_value(body, "ipv4", profile.ipv4, sizeof(profile.ipv4)) ||
@@ -4047,11 +5087,17 @@ refresh();setInterval(refresh,1500);
         if (!form_value(body, "key_value", profile.key.key_value, sizeof(profile.key.key_value)) ||
             !valid_key_value(profile.key.key_value))
             return httpd_resp_send_err(request, HTTPD_400_BAD_REQUEST, "Symmetric-key value must be blank or exactly 32 alphanumeric characters.");
+        if (!form_value(body, "ntp_holdover", ntp_holdover, sizeof(ntp_holdover)) ||
+            !required_u32(ntp_holdover, 0, 3600, profile.ntp_holdover_seconds))
+            return httpd_resp_send_err(request, HTTPD_400_BAD_REQUEST, "NTP holdover period must be between 0 and 3600 seconds.");
         if (!form_value(body, "ptp_key_id", ptp_key_id, sizeof(ptp_key_id)) || !optional_u16(ptp_key_id, &profile.ptp_key.key_id))
             return httpd_resp_send_err(request, HTTPD_400_BAD_REQUEST, "PTP symmetric-key Id must be blank or between 1 and 65535.");
         if (!form_value(body, "ptp_key_value", profile.ptp_key.key_value, sizeof(profile.ptp_key.key_value)) ||
             !valid_key_value(profile.ptp_key.key_value))
             return httpd_resp_send_err(request, HTTPD_400_BAD_REQUEST, "PTP symmetric-key value must be blank or exactly 32 alphanumeric characters.");
+        if (!form_value(body, "ptp_l2_holdover", ptp_l2_holdover, sizeof(ptp_l2_holdover)) ||
+            !required_u32(ptp_l2_holdover, 0, 3600, profile.ptp_l2_holdover_seconds))
+            return httpd_resp_send_err(request, HTTPD_400_BAD_REQUEST, "PTP L2 holdover period must be between 0 and 3600 seconds.");
         if (std::strstr(body, "stress_tests=") != nullptr)
         {
             if (!form_value(body, "stress_tests", stress_tests, sizeof(stress_tests)) || std::strcmp(stress_tests, "1") != 0)
@@ -4252,14 +5298,10 @@ refresh();setInterval(refresh,1500);
     esp_err_t status_handler(httpd_req_t *request)
     {
         ResponseBuffer response = allocate_response_buffer(StatusResponseBufferSize);
-        ResponseBuffer detail = allocate_response_buffer(ResultDetailSize + 512);
-        if (!response || !detail)
+        if (!response)
             return httpd_resp_send_err(request, HTTPD_500_INTERNAL_SERVER_ERROR, "Insufficient memory to generate status");
         char progress[sizeof(s_progress)];
         char prompt[sizeof(s_phase_prompt)];
-        char policy[1024];
-        char preflight[1280];
-        ptp_policy_text(policy, sizeof(policy));
         xSemaphoreTake(s_state_mutex, portMAX_DELAY);
         const char *ipv4_address = s_startup_ipv4[0] ? s_startup_ipv4 : "Not assigned";
         const char *ipv6_lla = s_startup_ipv6_linklocal[0] ? s_startup_ipv6_linklocal : "Not assigned";
@@ -4273,23 +5315,9 @@ refresh();setInterval(refresh,1500);
             ipv6_gua = s_ipv6_gua_was_assigned ? "Connection lost" : ipv6_gua;
         }
         const NetworkInfo network = read_network_info();
-        const auto firmware_mode = s_profile.firmware_mode;
+        const auto timeserver_mode = s_profile.timeserver_mode;
         const bool udp_ipv4_configured = s_profile.ptp_udp_ipv4[0] != '\0';
         const bool udp_ipv6_configured = s_profile.ptp_udp_ipv6[0] != '\0';
-        const bool same_observation = s_profile.ptp_mac[0] && std::strcmp(s_profile.ptp_mac, s_observed_ptp_mac) == 0 &&
-                                      s_profile.ptp_domain == s_observed_ptp_domain;
-        std::snprintf(preflight, sizeof(preflight),
-                      "Selected target: PTP L2 MAC=%s domain=%u; PTP L3 UDP IPv4=%s IPv6=%s domain=%u; "
-                      "NTP IPv4=%s IPv6=%s. %s Last observed L2: %s "
-                      "L2 tests do not require IP; the tester never silently substitutes a visible master.",
-                      s_profile.ptp_mac[0] ? s_profile.ptp_mac : "(not selected)", s_profile.ptp_domain,
-                      s_profile.ptp_udp_ipv4[0] ? s_profile.ptp_udp_ipv4 : "(disabled)",
-                      s_profile.ptp_udp_ipv6[0] ? s_profile.ptp_udp_ipv6 : "(disabled)", s_profile.ptp_udp_domain,
-                      s_profile.ipv4[0] ? s_profile.ipv4 : "(none)", s_profile.ipv6[0] ? s_profile.ipv6 : "(none)",
-                      ptp_tester::policy_error(PtpDutPolicy) == nullptr && s_profile.ptp_domain != PtpDutPolicy.domain
-                          ? "WARNING: selected domain conflicts with DUT policy."
-                          : "",
-                      same_observation ? s_observed_ptp_identity : "unavailable for this selected MAC/domain");
         const int written = std::snprintf(response.get(), StatusResponseBufferSize,
                                           "{\"running\":%s,\"target_valid\":%s,\"ready\":%s,\"link\":%s,\"ipv4\":%s,\"ipv6\":\"%s\","
                                           "\"physical_leds_available\":%s,\"physical_leds_on\":%s,\"physical_leds_flashing\":%s,\"physical_leds_flash_on\":%s,"
@@ -4302,7 +5330,7 @@ refresh();setInterval(refresh,1500);
                                           WS2812_RGB_enabled && s_tests_running.load() && s_physical_leds_on && s_led_strip != nullptr ? "true" : "false",
                                           s_test_leds_flash_on ? "true" : "false", network.mac,
                                           ipv4_address, ipv6_lla, ipv6_ula, ipv6_gua,
-                                          s_active_test < TestCount ? static_cast<int>(s_active_test) : -1,
+                                          s_active_test < TestCount ? static_cast<int>(Tests[s_active_test].number) : -1,
                                           s_phase_waiting ? "true" : "false", static_cast<unsigned long>(s_phase_token));
         std::snprintf(progress, sizeof(progress), "%s", s_progress);
         std::snprintf(prompt, sizeof(prompt), "%s", s_phase_prompt);
@@ -4313,8 +5341,6 @@ refresh();setInterval(refresh,1500);
         httpd_resp_set_hdr(request, "Cache-Control", "no-store");
         if (httpd_resp_sendstr_chunk(request, response.get()) != ESP_OK || send_escaped(request, progress, true) != ESP_OK ||
             httpd_resp_sendstr_chunk(request, "\",\"phase_prompt\":\"") != ESP_OK || send_escaped(request, prompt, true) != ESP_OK ||
-            httpd_resp_sendstr_chunk(request, "\",\"ptp_policy\":\"") != ESP_OK || send_escaped(request, policy, true) != ESP_OK ||
-            httpd_resp_sendstr_chunk(request, "\",\"ptp_preflight\":\"") != ESP_OK || send_escaped(request, preflight, true) != ESP_OK ||
             httpd_resp_sendstr_chunk(request, "\",\"tests\":[") != ESP_OK)
             return ESP_FAIL;
         size_t position = 0;
@@ -4322,11 +5348,11 @@ refresh();setInterval(refresh,1500);
         {
             xSemaphoreTake(s_state_mutex, portMAX_DELAY);
             const auto status = s_results[index].status;
-            std::snprintf(detail.get(), ResultDetailSize + 512, "%s", result_details(s_results[index]));
             xSemaphoreGive(s_state_mutex);
             std::snprintf(response.get(), StatusResponseBufferSize,
-                          "%s{\"id\":%u,\"number\":%u,\"name\":\"%s\",\"enabled\":%s,\"family\":%u,\"ntp\":%s,\"ptp\":%s,\"ptpL2\":%s,\"ptpL3\":%s,\"compatible\":%s,\"ptpOnly\":%s,\"requiresCombined\":%s,\"assisted\":%s,\"status\":\"%s\",\"time\":\"",
-                          position++ ? "," : "", static_cast<unsigned>(index), static_cast<unsigned>(TestNumbers[index]), Tests[index].name,
+                          "%s{\"id\":%u,\"number\":%u,\"name\":\"%s%s\",\"enabled\":%s,\"family\":%u,\"ntp\":%s,\"ptp\":%s,\"ptpL2\":%s,\"ptpL3\":%s,\"compatible\":%s,\"ptpOnly\":%s,\"requiresCombined\":%s,\"assisted\":%s,\"status\":\"%s\"}",
+                          position++ ? "," : "", Tests[index].number, Tests[index].number, Tests[index].name,
+                          test_assistance_suffix(Tests[index]),
                           Tests[index].enabled && !disabled_ptp_setting(Tests[index]) &&
                                   configured_ptp_udp_test(Tests[index], udp_ipv4_configured, udp_ipv6_configured)
                               ? "true"
@@ -4337,13 +5363,12 @@ refresh();setInterval(refresh,1500);
                           is_ptp_test(Tests[index]) ? "true" : "false",
                           is_ptp_l2_test(Tests[index]) ? "true" : "false",
                           is_ptp_udp_test(Tests[index]) ? "true" : "false",
-                          compatible_with_firmware_mode(Tests[index], firmware_mode) ? "true" : "false",
+                          compatible_with_timeserver_mode(Tests[index], timeserver_mode) ? "true" : "false",
                           Tests[index].kind == TestDefinition::Kind::PtpOnly ? "true" : "false",
                           test_involves_ntp(Tests[index]) ? "true" : "false",
                           test_requires_operator(Tests[index]) ? "true" : "false",
                           status_text(status));
-            if (httpd_resp_sendstr_chunk(request, response.get()) != ESP_OK || send_escaped(request, detail.get(), true) != ESP_OK ||
-                httpd_resp_sendstr_chunk(request, "\"}") != ESP_OK)
+            if (httpd_resp_sendstr_chunk(request, response.get()) != ESP_OK)
                 return ESP_FAIL;
         }
         if (httpd_resp_sendstr_chunk(request, "]}") != ESP_OK)
@@ -4381,10 +5406,8 @@ refresh();setInterval(refresh,1500);
             return httpd_resp_sendstr(request, "No tests are running.");
         }
 
-        xSemaphoreTake(s_state_mutex, portMAX_DELAY);
         s_stop_run_requested.store(true);
         s_stop_tests_requested.store(true);
-        xSemaphoreGive(s_state_mutex);
         return httpd_resp_sendstr(request, "stopping");
     }
 
@@ -4439,22 +5462,62 @@ refresh();setInterval(refresh,1500);
         return httpd_resp_sendstr(request, target_requires_external_warning() ? "external" : "internal");
     }
 
+    esp_err_t check_relay_handler(httpd_req_t *request)
+    {
+        if (!AutomateAssistedTesting || !ShowRelayCheckButtons)
+            return httpd_resp_send_err(request, HTTPD_404_NOT_FOUND, "Relay checks are disabled in this firmware");
+        char body[32]{}, relay[24]{};
+        if (!read_form_body(request, body, sizeof(body)) || !form_value(body, "relay", relay, sizeof(relay)))
+            return httpd_resp_send_err(request, HTTPD_400_BAD_REQUEST, "Missing relay");
+        int pin = -1;
+        if (std::strcmp(relay, "gnss") == 0)
+            pin = GnssRelayGpio;
+        else if (std::strcmp(relay, "pps") == 0)
+            pin = PpsRelayGpio;
+        else if (std::strcmp(relay, "server-link") == 0)
+            pin = ServerLinkRelayGpio;
+        else if (std::strcmp(relay, "dut-power") == 0)
+            pin = DutPowerRelayGpio;
+        if (pin < 0)
+            return httpd_resp_send_err(request, HTTPD_400_BAD_REQUEST, "Unknown relay");
+        xSemaphoreTake(s_state_mutex, portMAX_DELAY);
+        const bool busy = s_tests_running.load() || s_ote_in_progress;
+        xSemaphoreGive(s_state_mutex);
+        if (busy)
+        {
+            httpd_resp_set_status(request, "409 Conflict");
+            return httpd_resp_sendstr(request, "Cannot check relays while tests or an update are running.");
+        }
+        if (!s_assisted_relays_ready)
+            return httpd_resp_send_err(request, HTTPD_500_INTERNAL_SERVER_ERROR, "Assisted relay GPIO initialization failed");
+        const auto gpio = static_cast<gpio_num_t>(pin);
+        if (gpio_set_level(gpio, 1) != ESP_OK)
+            return httpd_resp_send_err(request, HTTPD_500_INTERNAL_SERVER_ERROR, "Unable to open relay");
+        vTaskDelay(pdMS_TO_TICKS(2000));
+        if (gpio_set_level(gpio, 0) != ESP_OK)
+        {
+            ESP_LOGE(Tag, "Unable to close checked relay GPIO%d", pin);
+            return httpd_resp_send_err(request, HTTPD_500_INTERNAL_SERVER_ERROR, "Unable to close relay");
+        }
+        return httpd_resp_sendstr(request, "closed");
+    }
+
     esp_err_t run_handler(httpd_req_t *request)
     {
         char scope[24]{};
         RunMetadata metadata{};
         xSemaphoreTake(s_state_mutex, portMAX_DELAY);
-        metadata.mode = s_profile.firmware_mode;
+        metadata.mode = s_profile.timeserver_mode;
         xSemaphoreGive(s_state_mutex);
         if (request->method == HTTP_POST)
         {
             char body[512]{};
             char mode[24]{};
             if (!read_form_body(request, body, sizeof(body)) || !form_value(body, "scope", scope, sizeof(scope)) ||
-                !form_value(body, "firmware_mode", mode, sizeof(mode)))
+                !form_value(body, "timeserver_mode", mode, sizeof(mode)))
                 return httpd_resp_send_err(request, HTTPD_400_BAD_REQUEST, "Invalid run metadata");
-            if (!parse_firmware_mode(mode, metadata.mode))
-                return httpd_resp_send_err(request, HTTPD_400_BAD_REQUEST, "Unknown firmware mode value");
+            if (!parse_timeserver_mode(mode, metadata.mode))
+                return httpd_resp_send_err(request, HTTPD_400_BAD_REQUEST, "Unknown Time Sever mode value");
         }
         else
         {
@@ -4491,14 +5554,17 @@ refresh();setInterval(refresh,1500);
         else if (std::strncmp(scope, "test-", 5) == 0)
         {
             char *end = nullptr;
-            const long index = std::strtol(scope + 5, &end, 10);
-            if (end != scope + 5 && *end == '\0' && index >= 0 && index < static_cast<long>(Tests.size()))
+            const long number = std::strtol(scope + 5, &end, 10);
+            const size_t index = number >= 1 && number <= static_cast<long>(TestCount)
+                                     ? test_index_for_number(static_cast<unsigned>(number))
+                                     : TestCount;
+            if (end != scope + 5 && *end == '\0' && index < Tests.size())
                 started = start_tests(TestRequest::Scope::Individual, metadata, static_cast<int>(index));
         }
         if (!started)
         {
             httpd_resp_set_status(request, "409 Conflict");
-            return httpd_resp_sendstr(request, "Tests or a firmware update are already running, tests are unavailable, or firmware mode differs from saved settings. Reload and save settings before running.");
+            return httpd_resp_sendstr(request, "Tests or a firmware update are already running, tests are unavailable, or Time Sever mode differs from saved settings. Reload and save settings before running.");
         }
         return httpd_resp_sendstr(request, "started");
     }
@@ -4506,8 +5572,7 @@ refresh();setInterval(refresh,1500);
     esp_err_t report_handler(httpd_req_t *request)
     {
         ResponseBuffer report = allocate_response_buffer(ReportBufferSize);
-        ResponseBuffer detail = allocate_response_buffer(ResultDetailSize + 512);
-        if (!report || !detail)
+        if (!report)
             return httpd_resp_send_err(request, HTTPD_500_INTERNAL_SERVER_ERROR, "Insufficient memory to generate report");
         xSemaphoreTake(s_state_mutex, portMAX_DELAY);
         char target[TargetNameSize * 12];
@@ -4516,13 +5581,29 @@ refresh();setInterval(refresh,1500);
         format_optional_u16(s_profile.ipv4_ntp_port, ipv4_port);
         format_optional_u16(s_profile.ipv6_ntp_port, ipv6_port);
         format_optional_u16(s_profile.key.key_id, key_id);
+        char preflight[1280];
+        const bool same_observation = s_profile.ptp_mac[0] && std::strcmp(s_profile.ptp_mac, s_observed_ptp_mac) == 0 &&
+                                      s_profile.ptp_domain == s_observed_ptp_domain;
+        const int preflight_length = std::snprintf(
+            preflight, sizeof(preflight),
+            "Selected target: PTP L2 MAC=%s domain=%u; PTP L3 UDP IPv4=%s IPv6=%s domain=%u; "
+            "NTP IPv4=%s IPv6=%s. %s Last observed L2: %s "
+            "L2 tests do not require IP; the tester never silently substitutes a visible master.",
+            s_profile.ptp_mac[0] ? s_profile.ptp_mac : "(not selected)", s_profile.ptp_domain,
+            s_profile.ptp_udp_ipv4[0] ? s_profile.ptp_udp_ipv4 : "(disabled)",
+            s_profile.ptp_udp_ipv6[0] ? s_profile.ptp_udp_ipv6 : "(disabled)", s_profile.ptp_udp_domain,
+            s_profile.ipv4[0] ? s_profile.ipv4 : "(none)", s_profile.ipv6[0] ? s_profile.ipv6 : "(none)",
+            ptp_tester::policy_error(PtpDutPolicy) == nullptr && s_profile.ptp_domain != PtpDutPolicy.domain
+                ? "WARNING: selected domain conflicts with DUT policy."
+                : "",
+            same_observation ? s_observed_ptp_identity : "unavailable for this selected MAC/domain");
         size_t cursor = std::snprintf(report.get(), ReportBufferSize,
                                       "<p align=\"center\"><strong>ESP32TimeServerTester Report</strong></p>\n\n"
                                       "## Settings\n\n"
                                       "| Settings | Values |\n"
                                       "| --- | --- |\n"
-                                      "| **Target time server:** | %s |\n"
-                                      "| **Firmware mode:** | %s |\n"
+                                      "| **Test suite name:** | %s |\n"
+                                      "| **Time Sever mode:** | %s |\n"
                                       "| **IPv4 address:** | %s |\n"
                                       "| **IPv4 NTP Port:** | %s |\n"
                                       "| **IPv6 address:** | %s |\n"
@@ -4531,18 +5612,22 @@ refresh();setInterval(refresh,1500);
                                       "| **PTP L2 domain:** | %u |\n"
                                       "| **PTP L2 symmetric-key id:** | %s |\n"
                                       "| **PTP L2 symmetric-key value:** | %s |\n"
+                                      "| **PTP L2 Holdover (seconds):** | %lu |\n"
                                       "| **PTP L3 UDP IPv4 master:** | %s |\n"
                                       "| **PTP L3 UDP IPv6 master:** | %s |\n"
                                       "| **PTP L3 UDP domain:** | %u |\n"
                                       "| **PTP L3 UDP withdrawal bound:** | %lu ms |\n"
+                                      "| **PTP L3 UDP Holdover (seconds):** | %lu |\n"
                                       "| **PTP L3 UDP multicast:** | IPv4 224.0.1.129; IPv6 ff02::181; event/general UDP ports 319/320; no PTP authentication |\n"
                                       "| **NTPv4 symmetric-key id:** | %s |\n"
                                       "| **NTPv4 symmetric-key value:** | %s |\n"
-                                      "| **Mini saturated stress tests:** | %s (%d NTP requests each) |\n\n"
+                                      "| **NTP Holdover (seconds):** | %lu |\n"
+                                      "| **Mini saturated stress tests:** | %s (%d NTP requests each) |\n"
+                                      "| **Automated assisted testing:** | %s |\n\n"
                                       "## Test results\n\n"
                                       "| No. | Test | Result | Reported date/time or PTP diagnostic |\n"
                                       "| ---: | --- | --- | --- |\n",
-                                      target, firmware_mode_label(s_profile.firmware_mode),
+                                      target, timeserver_mode_label(s_profile.timeserver_mode),
                                       s_profile.ipv4[0] ? s_profile.ipv4 : "(blank)",
                                       ipv4_port[0] ? ipv4_port : "(blank)",
                                       s_profile.ipv6[0] ? s_profile.ipv6 : "(blank)",
@@ -4550,14 +5635,18 @@ refresh();setInterval(refresh,1500);
                                       s_profile.ptp_mac[0] ? s_profile.ptp_mac : "(blank)", static_cast<unsigned>(s_profile.ptp_domain),
                                       s_profile.ptp_key.key_id ? "Present but redacted in this report" : "Not entered",
                                       s_profile.ptp_key.key_value[0] ? "Present but redacted in this report" : "Not entered",
+                                      static_cast<unsigned long>(s_profile.ptp_l2_holdover_seconds),
                                       s_profile.ptp_udp_ipv4[0] ? s_profile.ptp_udp_ipv4 : "(disabled)",
                                       s_profile.ptp_udp_ipv6[0] ? s_profile.ptp_udp_ipv6 : "(disabled)",
                                       static_cast<unsigned>(s_profile.ptp_udp_domain),
                                       static_cast<unsigned long>(s_profile.ptp_udp_withdrawal_ms),
+                                      static_cast<unsigned long>(s_profile.ptp_l3_udp_holdover_seconds),
                                       key_id[0] ? "Present but redacted in this report" : "not entered",
                                       s_profile.key.key_value[0] ? "Present but redacted in this report" : "Not entered",
+                                      static_cast<unsigned long>(s_profile.ntp_holdover_seconds),
                                       s_profile.stress_tests ? "Enabled" : "Disabled",
-                                      number_of_NTP_requests_in_a_mini_stress_test);
+                                      number_of_NTP_requests_in_a_mini_stress_test,
+                                      AutomateAssistedTesting ? "Enabled" : "Disabled");
         for (size_t index : TestOrder)
         {
             if (cursor >= ReportBufferSize)
@@ -4567,16 +5656,18 @@ refresh();setInterval(refresh,1500);
                                  : s_results[index].status == TestStatus::Fail
                                      ? "<span style=\"color:red\">Fail</span>"
                                      : status_text(s_results[index].status);
-            cursor += std::snprintf(report.get() + cursor, ReportBufferSize - cursor, "| %u | %s | %s | %s |\n",
-                                    static_cast<unsigned>(TestNumbers[index]), Tests[index].name,
+            cursor += std::snprintf(report.get() + cursor, ReportBufferSize - cursor, "| %u | %s%s | %s | %s |\n",
+                                    static_cast<unsigned>(TestNumbers[index]), Tests[index].name, test_assistance_suffix(Tests[index]),
                                     result, s_results[index].timestamp);
         }
         const NetworkInfo network = read_network_info();
         xSemaphoreGive(s_state_mutex);
-        if (cursor >= ReportBufferSize ||
+        if (preflight_length < 0 || static_cast<size_t>(preflight_length) >= sizeof(preflight) ||
+            cursor >= ReportBufferSize ||
             static_cast<size_t>(std::snprintf(report.get() + cursor, ReportBufferSize - cursor,
                                               "\n---\n\n"
                                               "%s v%s\n\n"
+                                              "Built: %s %s\n\n"
                                               "| Address Types | Addresses  |\n"
                                               "| --- | --- |\n"
                                               "| **MAC:** | %s |\n"
@@ -4587,6 +5678,7 @@ refresh();setInterval(refresh,1500);
                                               "\n---\n\n"
                                               "https://github.com/roblatour/ESP32TimeServerTester\n",
                                               get_app_metadata()->project_name, get_app_metadata()->version,
+                                              get_app_metadata()->build_date, get_app_metadata()->build_time,
                                               network.mac, network.ipv4, network.lla, network.ula, network.gua)) >=
                 ReportBufferSize - cursor)
             return httpd_resp_send_err(request, HTTPD_500_INTERNAL_SERVER_ERROR, "Report generation failed");
@@ -4630,16 +5722,34 @@ refresh();setInterval(refresh,1500);
         char policy[1024];
         ptp_policy_text(policy, sizeof(policy));
         if (send_escaped(request, policy, false) != ESP_OK ||
-            httpd_resp_sendstr_chunk(request, "\n\n## Detailed test evidence\n") != ESP_OK)
+            httpd_resp_sendstr_chunk(request, "\n\n") != ESP_OK ||
+            send_escaped(request, preflight, false) != ESP_OK ||
+            httpd_resp_sendstr_chunk(request,
+                                     "\n\nSettings opt-ins still apply. Unknown permits normal positive tests; "
+                                     "combined-load tests require an explicitly declared NTP and corresponding PTP transport. "
+                                     "Leave an L3 UDP master address blank to disable that family. "
+                                     "The IPv6 master address is normally its Ethernet link-local address. "
+                                     "L3 UDP uses no PTP symmetric key. Missing prerequisites or incomplete assisted phases are not passes."
+                                     "\n\n## Detailed test evidence\n") != ESP_OK)
             return ESP_FAIL;
         for (size_t index : TestOrder)
         {
             xSemaphoreTake(s_state_mutex, portMAX_DELAY);
             const TestStatus status = s_results[index].status;
-            std::snprintf(detail.get(), ResultDetailSize + 512, "%s", result_details(s_results[index]));
+            const size_t detail_size = std::strlen(result_details(s_results[index])) + 1;
+            ResponseBuffer detail = allocate_response_buffer(detail_size);
+            if (detail)
+                std::memcpy(detail.get(), result_details(s_results[index]), detail_size);
             xSemaphoreGive(s_state_mutex);
-            std::snprintf(report.get(), ReportBufferSize, "\n### %u. %s\n\n%s\n\nResult: **%s**\n",
-                          static_cast<unsigned>(TestNumbers[index]), Tests[index].name, Tests[index].description,
+            if (!detail)
+            {
+                detail = allocate_response_buffer(64);
+                if (!detail)
+                    return ESP_FAIL;
+                std::snprintf(detail.get(), 64, "Insufficient memory to include detailed evidence.");
+            }
+            std::snprintf(report.get(), ReportBufferSize, "\n### %u. %s%s\n\n%s\n\nResult: **%s**\n",
+                          static_cast<unsigned>(TestNumbers[index]), Tests[index].name, test_assistance_suffix(Tests[index]), Tests[index].description,
                           status_text(status));
             if (httpd_resp_sendstr_chunk(request, report.get()) != ESP_OK)
                 return ESP_FAIL;
@@ -4759,7 +5869,7 @@ refresh();setInterval(refresh,1500);
     void start_web_server()
     {
         httpd_config_t config = HTTPD_DEFAULT_CONFIG();
-        config.max_uri_handlers = 17;
+        config.max_uri_handlers = 18;
         config.stack_size = 8192;
         httpd_handle_t server = nullptr;
         ESP_ERROR_CHECK(httpd_start(&server, &config));
@@ -4773,6 +5883,7 @@ refresh();setInterval(refresh,1500);
             {"/targets/delete", HTTP_POST, delete_target_handler, nullptr},
             {"/status", HTTP_GET, status_handler, nullptr},
             {"/physical-leds", HTTP_POST, physical_leds_handler, nullptr},
+            {"/relay/check", HTTP_POST, check_relay_handler, nullptr},
             {"/run", HTTP_GET, run_handler, nullptr},
             {"/run", HTTP_POST, run_handler, nullptr},
             {"/phase/ack", HTTP_POST, acknowledge_phase_handler, nullptr},
@@ -5087,6 +6198,7 @@ extern "C" void app_main()
     }
     load_settings();
     load_physical_led_setting();
+    init_assisted_relays();
     init_status_leds();
     init_test_led_flash_timer();
     start_ethernet();

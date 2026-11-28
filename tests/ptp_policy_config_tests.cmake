@@ -139,11 +139,51 @@ if(NOT PTP_POLICY_AVAILABLE EQUAL 1 OR NOT PTP_POLICY_SELECTION EQUAL 1 OR
     message(FATAL_ERROR "Current PTP_L2 source contract did not produce validated metadata")
 endif()
 
+file(READ "${current_fixture}/main/main.cpp" holdover_runtime)
+string(REPLACE "ptp_time_qualified()" "ptp_time_qualified(ptpL2HoldoverDurationUs)" holdover_runtime "${holdover_runtime}")
+string(REPLACE "status.stratum != 1 || status.holdover)" "status.stratum != 1)" holdover_runtime "${holdover_runtime}")
+string(APPEND holdover_runtime "
+static bool ptp_time_qualified(int64_t holdover_duration_us)
+const ntp_reply_status_t status = get_timing_reference_status(holdover_duration_us);
+const bool holdover = holdover_duration_us > 0
+pps_age_us - Gnss_Validity_Timeout_Us <= holdover_duration_us
+")
+file(WRITE "${current_fixture}/main/main.cpp" "${holdover_runtime}")
+ptp_extract_policy("${current_fixture}")
+if(NOT PTP_POLICY_AVAILABLE EQUAL 1 OR NOT PTP_POLICY_QUALIFICATION_MS EQUAL 3500 OR
+   NOT PTP_POLICY_PROVENANCE STREQUAL "public-source-contract-v3-not-runtime-attestation")
+    message(FATAL_ERROR "Per-transport holdover source contract did not produce validated metadata")
+endif()
+string(REPLACE "pps_age_us - Gnss_Validity_Timeout_Us <= holdover_duration_us"
+               "pps_age_us <= holdover_duration_us" early_expiry_runtime "${holdover_runtime}")
+file(WRITE "${current_fixture}/main/main.cpp" "${early_expiry_runtime}")
+ptp_extract_policy("${current_fixture}")
+if(PTP_POLICY_AVAILABLE)
+    message(FATAL_ERROR "Per-transport contract accepted the old shortened holdover timing")
+endif()
+string(REPLACE "pps_age_us - Gnss_Validity_Timeout_Us <= holdover_duration_us"
+               "const int64_t holdover_used_us =
+    pps_age_us > Gnss_Validity_Timeout_Us ? pps_age_us - Gnss_Validity_Timeout_Us : 0;
+holdover_used_us <= holdover_duration_us" named_holdover_runtime "${holdover_runtime}")
+file(WRITE "${current_fixture}/main/main.cpp" "${named_holdover_runtime}")
+ptp_extract_policy("${current_fixture}")
+if(NOT PTP_POLICY_AVAILABLE EQUAL 1 OR
+   NOT PTP_POLICY_PROVENANCE STREQUAL "public-source-contract-v3-not-runtime-attestation")
+    message(FATAL_ERROR "Per-transport contract rejected the named holdover_used_us bound")
+endif()
+string(REPLACE "pps_age_us - Gnss_Validity_Timeout_Us : 0" "pps_age_us : 0"
+               named_early_expiry_runtime "${named_holdover_runtime}")
+file(WRITE "${current_fixture}/main/main.cpp" "${named_early_expiry_runtime}")
+ptp_extract_policy("${current_fixture}")
+if(PTP_POLICY_AVAILABLE)
+    message(FATAL_ERROR "Per-transport contract accepted a shortened named holdover bound")
+endif()
+
 if(DEFINED PTP_POLICY_SOURCE_DIR)
     ptp_extract_policy("${PTP_POLICY_SOURCE_DIR}")
     if(NOT PTP_POLICY_AVAILABLE EQUAL 1 OR
-       NOT PTP_POLICY_PROVENANCE STREQUAL "public-source-contract-v2-not-runtime-attestation")
+       NOT PTP_POLICY_PROVENANCE MATCHES "^public-source-contract-v[23]-not-runtime-attestation$")
         message(FATAL_ERROR "Configured current server source did not satisfy the public policy contract")
     endif()
 endif()
-message(STATUS "PASS: legacy/current extraction, cached/hash changes, optional/required policy without secrets, bounds, duplicate definitions, comments and missing contract")
+message(STATUS "PASS: legacy/current/holdover extraction, cached/hash changes, optional/required policy without secrets, timing/bounds, duplicate definitions, comments and missing contract")

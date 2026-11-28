@@ -1,4 +1,4 @@
-# ESP32 Time Server Tester (version 2)
+# ESP32 Time Server Tester (version 2.1)
 
 **ESP32 Time Server Tester** is a Network Time Protocol (NTP) and Precision Time Protocol (PTP) Time Server testing application designed to run on an ESP32-P4 development board with an Ethernet connection (as these are inexpensive yet capable of hardware timestamping over Ethernet Layer 2, IPv4, and IPv6).  It is an ideal companion to [ESP32TimeServer](https://github.com/roblatour/ESP32TimeServer) or any other local NTP or PTP Time Server solution under development.
 
@@ -18,7 +18,9 @@ multicast UDP over IPv4, IPv6, or both simultaneously.
 It allows you to save settings for multiple target servers, run individual tests or groups of
 tests, and review live testing results directly in your browser. 
 
-Additionally, the tool provides for a **Downloadable report** which details settings, test scenarios and testing results [click here for an example](./Misc/example_report_1.md).
+Optionally the program can be configured with physical relay switches to automate assisted GNSS, PPS, Ethernet connection and power loss testing
+
+Additionally, the tool provides for a **Downloadable report** which details settings, test scenarios and testing results [click here for an example](./Misc/example_report_1.md). The PTP interpretation limits, DUT policy metadata, selected-target summary, and PTP settings guidance are shown in the report rather than on the web UI.
 The screenshot and example reports may predate the PTP L3 UDP controls.
 
 ---
@@ -26,12 +28,14 @@ The screenshot and example reports may predate the PTP L3 UDP controls.
 ## Hardware
 
 
-| Qty | Item                                                                                                                                                                                                         |
-| --- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| 1   | any of the following (with or without their POE variants): [WaveShare ESP32-P4-ETH](https://www.waveshare.com/esp32-p4-eth.htm?sku=32086), WaveShare ESP32-P4-WIFI-ETH |
-| 2   | (optional) WS2812 RGB LEDs ([AliExpress](https://www.aliexpress.com/item/1005009109749689.html)) used to reflect IPv4 and IPv6 connection and testing status                                                 |
-| 1   | 470&Omega; resistor for the data connection to the first WS2812 (if the optional WS2812s are used)                                                                                                           |
-| —   | Ethernet cable, hookup wires, and either a PoE-capable switch/injector (for a PoE board) or a USB-C power supply and cable                                                                                   |
+| Qty | Item                                                                                                                                                                                                                     |
+| --- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| 1   | ESP32TimeServerTester - any of the following (with or without their POE variants): [WaveShare ESP32-P4-ETH](https://www.waveshare.com/esp32-p4-eth.htm?sku=32086), WaveShare ESP32-P4-WIFI-ETH                           |
+| 1   | Device Under Test (DUT); for example [ESP32TimeServer](https://github.com/roblatour/ESP32TimeServer) (minimal build compatible ESP32 + GNSS receiver with PPS + antenna)                                                 |
+| 2   | (optional) WS2812 RGB LEDs ([AliExpress](https://www.aliexpress.com/item/1005009109749689.html)) used to reflect IPv4 and IPv6 connection and testing status                                                             |
+| 1   | 470&Omega; resistor for the data connection to the first WS2812 (if the optional WS2812s are used)                                                                                                                       |
+| —   | (optional) (for automated assisted tests) 3.3v relay-driven normally closed paths for each of: GNSS UART, GNSS PPS, server-side Ethernet, and DUT power.  Use suitable relay drivers or modules, not bare coils on GPIOs |
+| —   | Ethernet cable, hookup wires, and either a PoE-capable switch/injector (for a PoE board) or a USB-C power supply and cable                                                                                               |
 
 > **WARNING — Do not power the ESP32-P4-POE-ETH from both USB-C and a PoE-powered
 > Ethernet cable at the same time.** Use only one power source.
@@ -43,10 +47,10 @@ The screenshot and example reports may predate the PTP L3 UDP controls.
 | First WS2812 pin | Connection                    | ESP32-P4 pin |
 | ---------------- | ----------------------------- | ------------ |
 | GND              | Direct                        | GND          |
-| DI               | Through a 470&Omega; resistor | GPIO 4       |
+| DI               | Through a 470&Omega; resistor | GPIO 2       |
 | 5V               | Direct                        | V5 / VBUS    |
 
-**Important:** Place the 470&Omega; resistor in series between GPIO 4 and **DI**
+**Important:** Place the 470&Omega; resistor in series between GPIO 2 and **DI**
 on the first WS2812. Do not omit it.
 
 #### First WS2812 RGB LED → second WS2812 RGB LED
@@ -57,6 +61,22 @@ on the first WS2812. Do not omit it.
 | GND              | GND               |
 | 5V               | 5V                |
 
+The first LED represents IPv4 and the second IPv6. Both LEDs need a common ground with the tester. `WS2812DataPin` in `main/ESP32TimeServerTesterSettings.h` selects the data GPIO; the wiring above matches its current value.
+
+#### Automated assisted-test relays → ESP32-P4-ETH / ESP32-P4-POE-ETH
+
+| Relay driver input | ESP32-P4 pin | Normally closed path to interrupt                                                                                                                                                                                            |
+| ------------------ | ------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| GNSS               | GPIO 3       | GNSS TX pin to DUT RX GPIO                                                                                                                                                                                                   |
+| PPS                | GPIO 4       | GNSS PPS to the DUT PPS GPIO                                                                                                                                                                                                 |
+| Server link        | GPIO 5       | Server-side Ethernet path ( see [this](https://oshwlab.com/roblatour/networkblockerv1) from [this project](https://github.com/roblatour/esp32NetworkBlocker) as an example on how a relay can open/close Ethernet data flow) |
+| DUT power          | GPIO 6       | Power to DUT                                                                                                                                                                                                                 |
+
+Connect each GPIO to an **active-high, 3.3 V-compatible relay driver input**, not directly to a relay coil. Power the drivers from a supply suitable for the relays and connect the driver ground to tester ground. Wire the appropriate **COM and NC contacts** in series with each controlled path: GPIO low keeps that path connected; GPIO high opens it during its assisted test. Switching the Ethernet link requires multiple appropriately rated contacts; do not route those signals through a single contact. Keep the tester's own power and Ethernet connection outside the switched paths. Do not power the DUT independently through USB when testing its carrier-fed power interruption.
+
+These GPIOs are defined by `GnssRelayGpio`, `PpsRelayGpio`, `ServerLinkRelayGpio`, and `DutPowerRelayGpio` in `main/ESP32TimeServerTesterSettings.h`. They are used when `AutomateAssistedTesting` is enabled; see `misc/automated_assisted_testing.md` for the assisted-test behavior.
+
+Here is an example of my own [home made rig](./misc/rig.jpg) which I Frankensteined together (I also drafted a PCB design but have not yet had it manufactured). 
 
 ---
 
@@ -224,36 +244,40 @@ Important Notes:<br>
    
    `http://x.x.x.x`
    (where `x.x.x.x` is the ESP32TimseServerTester's IPv4 address as shown in its console log).
-2. Enter a friendly **target time server** name and select its firmware mode:
+2. Enter a friendly **test suite name** name and select its Time Sever mode:
    unknown, NTP only, PTP L2 only, PTP L3 UDP only, NTP + PTP L2,
    NTP + PTP L3 UDP, PTP L2 + PTP L3 UDP, or NTP + PTP L2 + PTP L3 UDP.
    The mode is operator-declared, not detected automatically. Unknown permits
    ordinary positive tests; combined-load tests require an explicit mode
    containing NTP and the PTP transport under test.
-3. Configure the relevant NTP addresses and ports and/or the **PTP L2** master
-   MAC, domain, and optional key. Under those PTP settings, enter the **PTP L3
-   UDP** master's IPv4 address, IPv6 address, or both, and its UDP domain.
+3. Settings are grouped into **NTP**, **PTP L2**, and **PTP L3 UDP Multicast**.
+   Configure the relevant NTP addresses and ports and/or the PTP L2 master
+   MAC, domain, and optional key. In PTP L3 UDP Multicast, enter the master's
+   IPv4 address, IPv6 address, or both, and its UDP domain.
    These are unicast source addresses used to identify the server's multicast
    packets; for the reference server, use its Ethernet IPv6 link-local
    address without a zone suffix. Leave a master address blank to disable that
    family; simultaneous tests require both addresses. PTP L3 UDP uses no
    symmetric key. The NTP and PTP L2 keys remain separate.
-4. Save the settings and run individual tests or a group. **Run all PTP tests**
-   combines the available PTP L2 and PTP L3 UDP groups. The displayed and
-   execution order is:
+4. Save the settings and run individual tests or a group. The suite contains **115 numbered tests**. Tests 89-115 have a relay-controlled or manual phase; numbering and order do not change with the automation setting. See [the suite and fixture guide](./misc/automated_assisted_testing.md).
 
-   | Numbers | Group |
-   | --- | --- |
-   | 1-2 | IPv4 and IPv6 pings |
-   | 3-20 | NTP |
-   | 21-24 | Combined NTP + PTP L2 |
-   | 25-27 | Combined NTP + PTP L3 UDP |
-   | 28-52 | PTP L2, no operator assistance |
-   | 53-65 | PTP L3 UDP, no operator assistance |
-   | 66-76 | PTP L2, operator assistance |
-   | 77-84 | PTP L3 UDP, operator assistance |
+   | Numbers | Group                                                                   |
+   | ------- | ----------------------------------------------------------------------- |
+   | 1-2     | IPv4 and IPv6 pings                                                     |
+   | 3-15    | IPv4 NTP, no operator assistance                                        |
+   | 16-28   | IPv6 NTP, no operator assistance                                        |
+   | 29-62   | PTP L2 (incl. combined NTP), no assistance                              |
+   | 63-74   | IPv4 PTP L3 UDP, no operator assistance                                 |
+   | 75-88   | IPv6 / dual-stack PTP L3 UDP, no assistance                             |
+   | 89-90   | IPv4 / IPv6 NTP, relay or operator                                      |
+   | 91-103  | PTP L2 (incl. combined NTP), relay or operator; 100-101 are manual only |
+   | 104-109 | IPv4 PTP L3 UDP, relay or operator                                      |
+   | 110-115 | IPv6 PTP L3 UDP, relay or operator                                      |
 
-   The NTP + PTP L2 combined group includes an assisted holdover scenario.
+   Combined NTP/PTP tests are grouped by their PTP transport. When `AutomateAssistedTesting`
+   is `true`, the web UI's **Run unassisted** PTP buttons include the relay-backed tests.
+   When it is `false`, those tests are in the **Run assisted** groups instead.
+   Existing opt-ins and prerequisites apply in both modes.
 5. Results appear live in the web interface. PTP tests can take longer than
    ping and NTP tests. You may close and reopen the browser while testing
    continues; assisted tests wait for explicit operator action. If configured,
@@ -267,38 +291,11 @@ Important Notes:<br>
    settings, results, and detailed evidence. Key values are redacted. Here is
    an [example report](./misc/ESP32TimeServerTester_ESP32TimeServer_Test_(ULA).md).
 
-### PTP L3 UDP testing
 
-- The tester joins `224.0.1.129` for IPv4 and `ff02::181` on the Ethernet
-  interface for IPv6. Event and general traffic use UDP ports 319 and 320,
-  with a multicast TTL/hop limit of 1. The network must pass IPv4 IGMP and/or
-  IPv6 MLD multicast traffic. The reference server sends its Delay_Resp on
-  general port 320; the tester accepts a matching response on either receive
-  port.
-- Tests cover Announce and master identity, two-step Sync/Follow_Up pairing,
-  E2E Delay_Req/Delay_Resp matching, time properties, sustained traffic,
-  malformed requests, and simultaneous dual-stack service. Combined-load
-  variants also exercise NTP. The simultaneous test expects both transports
-  to advertise the same grandmaster identity.
-- Assisted GNSS, PPS, server-link and restart scenarios observe withdrawal
-  after the configured **PTP L3 UDP withdrawal bound**, then request
-  restoration and verify fresh service. Set the bound to the DUT's expected
-  maximum withdrawal time. Operator confirmation, isolation and the relevant
-  settings opt-ins are required.
-- `PtpNegativeTestsEnabled`, `PtpAssistedTestsEnabled`, and
-  `PtpCombinedLoadEnabled` in
-  [`main/ESP32TimeServerTesterSettings.h`](./main/ESP32TimeServerTesterSettings.h)
-  also gate the corresponding L3 tests. Combined load additionally requires
-  the target's stress-test setting and NTP address/port for each selected
-  family; required NTP authentication still needs its separate NTP key.
-- These socket-based UDP tests do **not** obtain hardware timestamps or
-  receive-drop counters. They do not measure clock offset, path delay, servo
-  performance, or synchronization accuracy. Missing traffic or timeouts can
-  also reflect the network or tester; a failed test alone does not establish
-  the cause. A negative-test pass means no matching response was observed
-  between healthy controls; it cannot rule out an unseen dropped response. The
-  tests are not a full IEEE 1588 profile or BMCA conformance suite. Use packet
-  capture and an independent hardware-timestamped client for further diagnosis.
+>Note: Testing is best conducted when strong satellite reception is expected.
+>Delays achieving a GNSS fix or PPS lock may cause testing to report 'Could not run' rather
+>than Pass/Fail for no other reason than a fix or lock could not be established in a timely 
+>manner (which would not be the server fault).
 
 ---
 ## If you make code changes

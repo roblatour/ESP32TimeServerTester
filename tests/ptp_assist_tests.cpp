@@ -1,5 +1,6 @@
 #define PTP_TESTER_HOST_TEST
 #include "../main/ptp_tester.h"
+#include "../main/gnss_loss_checks.h"
 
 #include <algorithm>
 #include <array>
@@ -12,6 +13,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace
 {
@@ -19,24 +21,42 @@ namespace
     constexpr int AF_UNSPEC = 0;
     constexpr int AF_INET = 4;
     constexpr int AF_INET6 = 6;
-    constexpr size_t NtpTestCount = 20;
+    constexpr size_t NtpTestCount = 30;
     constexpr size_t PtpL2TestCount = static_cast<size_t>(ptp_tester::Test::Count);
-    constexpr size_t PtpUdpTestCount = 24;
+    constexpr size_t PtpUdpTestCount = 38;
     constexpr size_t TestCount = NtpTestCount + PtpL2TestCount + PtpUdpTestCount;
     constexpr bool PtpTestsEnabled = true;
+#ifdef PTP_TEST_AUTOMATION
+    constexpr bool AutomateAssistedTesting = true;
+#else
+    constexpr bool AutomateAssistedTesting = false;
+#endif
+    constexpr int GnssRelayGpio = 3;
+    constexpr int PpsRelayGpio = 4;
+    constexpr int ServerLinkRelayGpio = 5;
+    constexpr int DutPowerRelayGpio = 6;
     struct RunMetadata
     {
         ptp_tester::FirmwareMode mode = ptp_tester::FirmwareMode::Unknown;
     };
     enum class TestStatus
     {
-        Running, AwaitingOperatorAction, Skipped, TimedOutAwaitingOperatorAction
+        Running,
+        AwaitingOperatorAction,
+        Skipped,
+        TimedOutAwaitingOperatorAction
     };
     struct TestResult
     {
         TestStatus status = TestStatus::Running;
     };
     constexpr uint32_t PtpOperatorPhaseTimeoutMs = 120000;
+    constexpr uint32_t PtpObservationMs = 20000;
+    constexpr uint32_t PtpResponseWindowMs = 500;
+    struct
+    {
+        uint32_t ntp_holdover_seconds = 180;
+    } s_profile;
     bool PtpNegativeTestsEnabled = true;
     bool PtpSuppressionTestEnabled = true;
     bool PtpAssistedTestsEnabled = true;
@@ -60,13 +80,33 @@ namespace
     void xSemaphoreTake(int, int) {}
     void xSemaphoreGive(int) {}
 
-    enum class Action { Acknowledge, Skip, Stop, Disconnect, LinkGeneration, Timeout };
+    enum class Action
+    {
+        Acknowledge,
+        Skip,
+        Stop,
+        Disconnect,
+        LinkGeneration,
+        Timeout
+    };
     Action s_action = Action::Acknowledge;
     int64_t s_now = 1000000;
     std::atomic<bool> s_stop{false};
     std::atomic<bool> &s_stop_tests_requested = s_stop;
     std::atomic<bool> s_stop_run_requested{false};
     using esp_err_t = int;
+    using gpio_num_t = int;
+    constexpr esp_err_t ESP_OK = 0;
+    bool s_assisted_relays_ready = false;
+    std::array<std::pair<int, uint32_t>, 16> s_gpio_writes{};
+    size_t s_gpio_write_count = 0;
+    int s_gpio_failure = -1;
+    esp_err_t gpio_set_level(gpio_num_t pin, uint32_t level)
+    {
+        s_gpio_writes.at(s_gpio_write_count++) = {pin, level};
+        return pin == s_gpio_failure ? -1 : ESP_OK;
+    }
+    const char *esp_err_to_name(esp_err_t) { return "ESP_OK"; }
     constexpr int HTTPD_400_BAD_REQUEST = 400;
     struct httpd_req_t
     {
@@ -111,12 +151,15 @@ namespace
         check(s_phase_waiting && s_results[s_active_test].status == TestStatus::AwaitingOperatorAction,
               "prompt is visible and awaiting action while the task waits");
         s_captured_prompt = s_phase_prompt;
-        s_now += s_action == Action::Timeout ? 300000000 : static_cast<int64_t>(ticks) * 1000;
+        s_now += s_action == Action::Timeout ? static_cast<int64_t>(PtpOperatorPhaseTimeoutMs) * 1000
+                                             : static_cast<int64_t>(ticks) * 1000;
         if (++s_delay_calls < 2)
             return;
         switch (s_action)
         {
-        case Action::Acknowledge: s_phase_acknowledged = true; break;
+        case Action::Acknowledge:
+            s_phase_acknowledged = true;
+            break;
         case Action::Skip:
         {
             char token[16];
@@ -126,10 +169,17 @@ namespace
             check(request.status == 200, "current Skip request is accepted");
             break;
         }
-        case Action::Stop: s_stop.store(true); break;
-        case Action::Disconnect: s_ethernet_connected.store(false); break;
-        case Action::LinkGeneration: s_tester_link_generation.fetch_add(1); break;
-        case Action::Timeout: break;
+        case Action::Stop:
+            s_stop.store(true);
+            break;
+        case Action::Disconnect:
+            s_ethernet_connected.store(false);
+            break;
+        case Action::LinkGeneration:
+            s_tester_link_generation.fetch_add(1);
+            break;
+        case Action::Timeout:
+            break;
         }
     }
 
@@ -144,6 +194,15 @@ namespace
     }
 
 #include "ptp_assist_production.inc"
+
+    bool s_holdover_confirms = true;
+    unsigned s_holdover_checks = 0;
+    bool automated_ntp_holdover_phase(PtpRunContext *, bool, int64_t, const std::atomic<bool> &,
+                                      ptp_tester::AssistPoll, void *)
+    {
+        ++s_holdover_checks;
+        return s_holdover_confirms;
+    }
 
     const char *setting_for(TestDefinition::Kind kind)
     {
@@ -194,20 +253,20 @@ namespace
             check(assist(restoration, context), "both standby operator phases accept valid acknowledgements");
             check(s_poll_calls >= 3 && !context.missing_action && !context.skipped && !context.action_timed_out,
                   "foreign refresh/RX polling continues throughout both acknowledgement waits");
-            check(s_phase_deadline_us == 601000000 && s_captured_prompt.find("10 minutes") != std::string::npos,
-                  "standby GNSS phases allow exactly ten minutes per prompt");
+            check(s_phase_deadline_us == 121000000 && s_captured_prompt.find("2 minutes") != std::string::npos,
+                  "standby GNSS phases allow exactly two minutes per prompt");
             check(s_captured_prompt.find("GNSS") != std::string::npos &&
-                  s_captured_prompt.find("PPS") != std::string::npos &&
-                  s_captured_prompt.find("foreign master") != std::string::npos &&
-                  s_captured_prompt.find("restore GNSS manually") != std::string::npos,
+                      s_captured_prompt.find("PPS") != std::string::npos &&
+                      s_captured_prompt.find("foreign master") != std::string::npos &&
+                      s_captured_prompt.find("restore GNSS manually") != std::string::npos,
                   "scope, foreign refresh and manual restoration instructions are explicit");
             check(s_captured_prompt.find(restoration ? "fresh GNSS/PPS qualification" : "wire silence alone") != std::string::npos,
                   "operator verifies the actual GNSS state instead of inferring it from standby silence");
             check(std::strstr(context.phases, "operator acknowledged") != nullptr &&
-                  std::strstr(context.phases, restoration ? "Restoration" : "Injection") != nullptr,
+                      std::strstr(context.phases, restoration ? "Restoration" : "Injection") != nullptr,
                   "both operator acknowledgements appear in detailed evidence");
             check(!s_phase_waiting && s_phase_prompt[0] == '\0' &&
-                  s_results[s_active_test].status == TestStatus::Running,
+                      s_results[s_active_test].status == TestStatus::Running,
                   "acknowledgement clears the prompt and restores running status");
         }
         for (auto test : {ptp_tester::Test::GnssRecovery, ptp_tester::Test::PpsRecovery,
@@ -220,11 +279,10 @@ namespace
                 check(ptp_assist(test, restoration, s_stop, &context, nullptr, nullptr),
                       "existing assisted tests still work without a cooperative poll");
                 check(s_poll_calls == 0 && !context.missing_action, "null poll preserves existing assistance behavior");
-                const uint32_t expected_timeout_ms = test == ptp_tester::Test::LinkRecovery ? 120000U : 600000U;
-                check(operator_phase_timeout_ms(test) == expected_timeout_ms &&
-                      s_phase_deadline_us == 1000000 + static_cast<int64_t>(expected_timeout_ms) * 1000 &&
-                      s_captured_prompt.find(test == ptp_tester::Test::LinkRecovery ? "2 minutes" : "10 minutes") != std::string::npos,
-                      "both phases use ten minutes for GNSS/PPS/restart and two minutes for link recovery");
+                check(operator_phase_timeout_ms(test) == PtpOperatorPhaseTimeoutMs &&
+                          s_phase_deadline_us == 121000000 &&
+                          s_captured_prompt.find("2 minutes") != std::string::npos,
+                      "all GNSS/PPS/link/restart phases allow exactly two minutes");
             }
         }
         for (bool restoration : {false, true})
@@ -232,9 +290,9 @@ namespace
             reset(Action::Timeout);
             PtpRunContext context{};
             check(!ptp_assist(ptp_tester::Test::RestartRecovery, restoration, s_stop, &context, nullptr, nullptr) &&
-                  context.action_timed_out && s_now == 601000000 &&
-                  s_results[s_active_test].status == TestStatus::TimedOutAwaitingOperatorAction,
-                  "both restart/OTA phases time out after exactly ten minutes without acknowledgement");
+                      context.action_timed_out && s_now == 121000000 &&
+                      s_results[s_active_test].status == TestStatus::TimedOutAwaitingOperatorAction,
+                  "both restart/OTA phases time out after exactly two minutes without acknowledgement");
         }
         for (auto test : {ptp_tester::Test::StandbyPpsRecovery, ptp_tester::Test::StandbyLinkRecovery,
                           ptp_tester::Test::StandbyRestartRecovery})
@@ -246,10 +304,11 @@ namespace
                 check(ptp_assist(test, restoration, s_stop, &context, poll, &s_poll_calls),
                       "new standby fault and restoration prompts accept operator acknowledgements");
                 check(s_poll_calls >= 3 && s_captured_prompt.find("foreign master") != std::string::npos &&
-                      s_captured_prompt.find("tester link") != std::string::npos,
+                          s_captured_prompt.find("tester link") != std::string::npos,
                       "new standby prompts keep refreshing candidates and distinguish the tester link");
-                check(operator_phase_timeout_ms(test) == 600000U,
-                      "new standby interactions have bounded ten-minute operator phases");
+                check(operator_phase_timeout_ms(test) == PtpOperatorPhaseTimeoutMs &&
+                          s_captured_prompt.find("2 minutes") != std::string::npos,
+                      "new standby interactions allow two-minute operator phases");
             }
         }
         for (auto phase : {ptp_tester::Test::KeyRotationReady, ptp_tester::Test::KeyRotation,
@@ -260,9 +319,12 @@ namespace
                 reset();
                 PtpRunContext context{};
                 check(ptp_assist(phase, restoration, s_stop, &context, nullptr, nullptr) &&
-                      s_captured_prompt.find("fixture") != std::string::npos &&
-                      s_captured_prompt.find("key") != std::string::npos,
+                          s_captured_prompt.find("fixture") != std::string::npos &&
+                          s_captured_prompt.find("key") != std::string::npos,
                       "rotation phases require explicit fixture and key confirmation");
+                check(operator_phase_timeout_ms(phase) == PtpOperatorPhaseTimeoutMs &&
+                          s_captured_prompt.find("2 minutes") != std::string::npos,
+                      "rotation phases allow two minutes per operator prompt");
                 check(s_captured_prompt.find("0123456789") == std::string::npos,
                       "operator prompts do not expose fixture or profile key values");
             }
@@ -274,10 +336,11 @@ namespace
             check(ptp_assist(ptp_tester::Test::StartupListening, restoration, s_stop, &context, poll, &s_poll_calls),
                   "timestamp-referenced startup prompts accept confirmed worker states");
             check(s_poll_calls >= 3 && s_captured_prompt.find("worker") != std::string::npos &&
-                  s_captured_prompt.find("qualified") != std::string::npos,
+                      s_captured_prompt.find("qualified") != std::string::npos,
                   "startup requires qualified timing and continuous tester observation");
-            check(operator_phase_timeout_ms(ptp_tester::Test::StartupListening) == 600000U,
-                  "startup fixture prompts remain bounded");
+            check(operator_phase_timeout_ms(ptp_tester::Test::StartupListening) == PtpOperatorPhaseTimeoutMs &&
+                      s_captured_prompt.find("2 minutes") != std::string::npos,
+                  "startup fixture prompts allow two minutes");
         }
         for (bool restoration : {false, true})
         {
@@ -287,9 +350,11 @@ namespace
                              restoration ? nullptr : poll, restoration ? nullptr : &s_poll_calls),
                   "unqualified-expiry phases require explicit operator acknowledgement");
             check(s_captured_prompt.find("generation") != std::string::npos &&
-                  s_captured_prompt.find("GNSS") != std::string::npos &&
-                  s_captured_prompt.find(restoration ? "no longer being refreshed" : "unqualified") != std::string::npos,
+                      s_captured_prompt.find("GNSS") != std::string::npos &&
+                      s_captured_prompt.find(restoration ? "no longer being refreshed" : "unqualified") != std::string::npos,
                   "the operator independently confirms timing, generation and whether foreign refresh continues");
+            check(s_phase_deadline_us == 121000000 && s_captured_prompt.find("2 minutes") != std::string::npos,
+                  "unqualified-expiry phases allow two minutes per prompt");
         }
         for (bool restoration : {false, true})
         {
@@ -298,18 +363,22 @@ namespace
             check(ptp_assist(ptp_tester::Test::SelectionNtpHoldover, restoration, s_stop, &context, poll, &s_poll_calls),
                   "loaded NTP holdover phases accept explicit operator confirmation");
             check(s_poll_calls >= 3 && s_captured_prompt.find("GNSS") != std::string::npos &&
-                  s_captured_prompt.find("foreign master") != std::string::npos &&
-                  (restoration || s_captured_prompt.find("NTP holdover") != std::string::npos),
+                      s_captured_prompt.find("foreign master") != std::string::npos &&
+                      (restoration || s_captured_prompt.find("NTP holdover") != std::string::npos),
                   "the candidate stays refreshed and the operator independently confirms holdover");
+            check(s_phase_deadline_us == 121000000 && s_captured_prompt.find("2 minutes") != std::string::npos,
+                  "NTP holdover phases allow two minutes per prompt");
         }
         for (auto phase : {ptp_tester::Test::StartupRestore, ptp_tester::Test::TimingRestore})
         {
             reset();
             PtpRunContext context{};
             check(ptp_assist(phase, true, s_stop, &context, nullptr, nullptr) &&
-                  s_captured_prompt.find("qualification") != std::string::npos &&
-                  s_captured_prompt.find("tester link") != std::string::npos,
+                      s_captured_prompt.find("qualification") != std::string::npos &&
+                      s_captured_prompt.find("tester link") != std::string::npos,
                   "interrupted worker and timing fixtures require an explicit qualified restoration acknowledgement");
+            check(s_phase_deadline_us == 121000000 && s_captured_prompt.find("2 minutes") != std::string::npos,
+                  "worker and timing restoration phases allow two minutes per prompt");
         }
     }
 
@@ -321,7 +390,7 @@ namespace
         check(!assist(false, failed) && failed.missing_action && !failed.action_timed_out,
               "refresh/RX failure rejects the phase without pretending it timed out");
         check(s_poll_calls == 1 && s_delay_calls == 0 &&
-              std::strstr(failed.phases, "observation/refresh failed") != nullptr,
+                  std::strstr(failed.phases, "observation/refresh failed") != nullptr,
               "failed polling is surfaced immediately in detailed evidence");
         for (Action action : {Action::Skip, Action::Stop, Action::Disconnect, Action::LinkGeneration, Action::Timeout})
         {
@@ -332,21 +401,21 @@ namespace
             if (action == Action::Skip)
             {
                 check(context.skipped && !context.action_timed_out &&
-                      s_results[s_active_test].status == TestStatus::Skipped,
+                          s_results[s_active_test].status == TestStatus::Skipped,
                       "skip remains Skipped, not a failure or timeout");
                 const uint32_t token = s_phase_token;
                 const uint32_t polls = s_poll_calls;
                 check(s_delay_calls == 2 && s_now == 1100000,
                       "skip exits the operator wait within its 50 ms polling interval");
                 check(!assist(false, context) && context.skipped && s_phase_token == token &&
-                      s_poll_calls == polls && !s_phase_waiting,
+                          s_poll_calls == polls && !s_phase_waiting,
                       "skipped tests cannot reopen a later phase or resume foreign refresh");
                 check(s_stop_tests_requested.load() && !s_stop_run_requested.load(),
                       "Skip cancels current workers without stopping the remaining run");
             }
             else if (action == Action::Timeout)
                 check(context.action_timed_out && context.missing_action &&
-                      s_results[s_active_test].status == TestStatus::TimedOutAwaitingOperatorAction,
+                          s_results[s_active_test].status == TestStatus::TimedOutAwaitingOperatorAction,
                       "missing acknowledgement retains the distinct timeout result");
             else
                 check(context.missing_action && !context.action_timed_out,
@@ -391,7 +460,7 @@ namespace
                     check(std::strcmp(disabled, assisted ? "PtpSuppressionTestEnabled" : "PtpAssistedTestsEnabled") == 0,
                           "UI/report identify the exact disabled setting");
                 check((setting_for(TestDefinition::Kind::PtpGnssRecovery) == nullptr) == assisted &&
-                      (setting_for(TestDefinition::Kind::PtpForeignAnnounce) == nullptr) == suppression,
+                          (setting_for(TestDefinition::Kind::PtpForeignAnnounce) == nullptr) == suppression,
                       "existing assisted and foreign-master tests keep their own opt-in semantics");
             }
         for (bool negative : {false, true})
@@ -443,65 +512,200 @@ namespace
                 }
     }
 
+    void dual_relay_automation()
+    {
+        {
+            reset();
+            s_assisted_relays_ready = true;
+            s_gpio_write_count = 0;
+            s_gpio_failure = -1;
+            s_stop.store(true);
+            PtpRunContext context{};
+            context.relay_gpio = ServerLinkRelayGpio;
+            check(!ptp_assist(ptp_tester::Test::LinkRecovery, true, s_stop, &context, nullptr, nullptr) &&
+                      s_gpio_write_count == 1 &&
+                      s_gpio_writes[0] == std::make_pair(ServerLinkRelayGpio, uint32_t{0}),
+                  "automated relay restoration is attempted even after cancellation");
+        }
+        for (const int failure_pin : {-1, 3, 4})
+        {
+            reset();
+            s_assisted_relays_ready = true;
+            s_gpio_write_count = 0;
+            s_gpio_failure = failure_pin;
+            PtpRunContext context{};
+            context.relay_gpio = 3;
+            context.secondary_relay_gpio = 4;
+            const bool injected = ptp_assist(ptp_tester::Test::ExtendedGnssLoss, false, s_stop, &context, nullptr, nullptr);
+            check(injected == (failure_pin < 0), "either relay switching failure prevents successful injection");
+            check(s_gpio_write_count == 2 && s_gpio_writes[0] == std::make_pair(3, uint32_t{1}) &&
+                      s_gpio_writes[1] == std::make_pair(4, uint32_t{1}),
+                  "extended loss disconnects both UART and PPS without an operator prompt");
+            s_gpio_failure = -1;
+            check(ptp_assist(ptp_tester::Test::ExtendedGnssLoss, true, s_stop, &context, nullptr, nullptr),
+                  "restoration is available after a failed injection");
+            check(s_gpio_write_count == 4 && s_gpio_writes[2] == std::make_pair(3, uint32_t{0}) &&
+                      s_gpio_writes[3] == std::make_pair(4, uint32_t{0}),
+                  "extended-loss restoration reconnects both UART and PPS");
+            check(s_delay_calls == 0 && !s_phase_waiting, "automated dual-relay phases do not wait for acknowledgement");
+            check(std::strstr(context.phases, "secondary GPIO4") != nullptr,
+                  "evidence includes the secondary relay transition");
+        }
+        for (const bool confirms : {true, false})
+        {
+            reset();
+            s_assisted_relays_ready = true;
+            s_gpio_write_count = 0;
+            s_gpio_failure = -1;
+            s_holdover_checks = 0;
+            s_holdover_confirms = confirms;
+            PtpRunContext context{};
+            context.relay_gpio = 3;
+            context.secondary_relay_gpio = 4;
+            check(ptp_assist(ptp_tester::Test::SelectionNtpHoldover, false, s_stop, &context, nullptr, nullptr) == confirms &&
+                      s_holdover_checks == 1 && context.missing_action == !confirms && s_delay_calls == 0,
+                  "automated NTP holdover injection succeeds only after the tester confirms holdover");
+            check(s_gpio_writes[0] == std::make_pair(3, uint32_t{1}) && s_gpio_writes[1] == std::make_pair(4, uint32_t{1}),
+                  "automated NTP holdover removes both GNSS UART and PPS");
+            check(confirms ? s_gpio_write_count == 2
+                           : s_gpio_write_count == 4 && s_gpio_writes[2] == std::make_pair(3, uint32_t{0}) &&
+                                 s_gpio_writes[3] == std::make_pair(4, uint32_t{0}) &&
+                                 std::strstr(context.phases, "not confirmed") != nullptr,
+                  "unconfirmed holdover restores the fixture immediately");
+        }
+        {
+            reset();
+            s_assisted_relays_ready = true;
+            s_gpio_write_count = 0;
+            s_holdover_checks = 0;
+            s_holdover_confirms = true;
+            s_profile.ntp_holdover_seconds = 30;
+            PtpRunContext context{};
+            context.relay_gpio = 3;
+            context.secondary_relay_gpio = 4;
+            check(!ptp_assist(ptp_tester::Test::SelectionNtpHoldover, false, s_stop, &context, nullptr, nullptr) &&
+                      context.missing_action && s_gpio_write_count == 0 && s_holdover_checks == 0 &&
+                      std::strstr(context.phases, "shorter") != nullptr,
+                  "too-short NTP holdover is reported before any fault is injected");
+            s_profile.ntp_holdover_seconds = 180;
+        }
+    }
+
     void catalog_and_dispatch()
     {
+        check(test_index_for_number(0) == TestCount && test_index_for_number(116) == TestCount,
+              "unknown public test numbers cannot select array entries");
         std::array<bool, TestCount> seen{};
-        std::array<unsigned, 8> groups{};
-        unsigned previous_group = 0;
+        std::array<bool, PtpL2TestCount> l2_seen{};
+        std::array<unsigned, 10> groups{};
+        bool assisted_seen = false;
+        const auto requires_manual_action = [](unsigned number)
+        {
+            return number >= 89 && (!AutomateAssistedTesting || number == 100 || number == 101);
+        };
         for (size_t position = 0; position < TestCount; ++position)
         {
             const size_t index = TestOrder[position];
             check(index < TestCount && !seen[index] && TestNumbers[index] == position + 1,
                   "UI/report ordering exposes every real catalog entry exactly once with sequential numbers");
             seen[index] = true;
+            check(Tests[index].number == position + 1 && test_index_for_number(Tests[index].number) == index,
+                  "explicit registry numbers drive public selection independently of private indexes");
             check(Tests[index].name && Tests[index].name[0] && Tests[index].description && Tests[index].description[0],
                   "every selectable/reportable test has a name and description");
-            if (index >= NtpTestCount && index < NtpTestCount + PtpL2TestCount)
-                check(is_ptp_l2_test(Tests[index]) &&
-                      static_cast<size_t>(ptp_test_id(Tests[index])) == index - NtpTestCount,
-                      "each PTP L2 entry dispatches to its stable engine ID");
-            if (index >= NtpTestCount + PtpL2TestCount)
-                check(is_ptp_udp_test(Tests[index]) && std::strncmp(Tests[index].name, "PTP L3 UDP ", 11) == 0,
-                      "each UDP entry has the required label and dispatches to the UDP engine");
             if (is_ptp_l2_test(Tests[index]))
-                check(std::strncmp(Tests[index].name, "PTP L2", 6) == 0, "all old PTP names identify L2");
+            {
+                const size_t id = static_cast<size_t>(ptp_test_id(Tests[index]));
+                check(id < PtpL2TestCount && !l2_seen[id], "each PTP L2 entry has a unique stable engine ID");
+                l2_seen[id] = true;
+                check(std::strncmp(Tests[index].name, "PTP L2", 6) == 0, "all PTP L2 names identify L2");
+            }
+
+            if (is_ptp_udp_test(Tests[index]))
+                check(std::strstr(Tests[index].name, "PTP L3 UDP ") != nullptr,
+                      "each UDP entry has the required label and dispatches to the UDP engine");
             const auto &test = Tests[index];
-            const unsigned group = test.kind == TestDefinition::Kind::Ping ? 0
-                                 : !is_ptp_test(test) ? 1
-                                 : is_ptp_l2_test(test) && test_involves_ntp(test) ? 2
-                                 : is_ptp_udp_test(test) && test_involves_ntp(test) ? 3
-                                 : is_ptp_l2_test(test) && !test_requires_operator(test) ? 4
-                                 : is_ptp_udp_test(test) && !test_requires_operator(test) ? 5
-                                 : is_ptp_l2_test(test) ? 6 : 7;
-            check(group >= previous_group, "display order follows ping, NTP, combined, L2/L3 unattended and L2/L3 assisted groups");
-            previous_group = group;
+            const bool has_assisted_phase = test_has_assisted_phase(test);
+            const bool assisted = requires_manual_action(test.number);
+            check(test_requires_operator(test) == assisted &&
+                      std::strcmp(test_assistance_suffix(test), assisted ? " (assisted)" : "") == 0,
+                  "only tests requiring a manual phase are classified and labeled as assisted");
+            const size_t group = test.kind == TestDefinition::Kind::Ping                                       ? 0
+                                 : !is_ptp_test(test)                                                         ? (has_assisted_phase ? 9 : 1)
+                                 : is_ptp_l2_test(test) && test_involves_ntp(test) && !has_assisted_phase      ? 2
+                                 : is_ptp_l2_test(test) && !has_assisted_phase                                 ? 3
+                                 : is_ptp_udp_test(test) && test.family == AF_INET && !has_assisted_phase      ? 4
+                                 : is_ptp_udp_test(test) && test.family == AF_INET6 && !has_assisted_phase     ? 5
+                                 : is_ptp_udp_test(test) && !has_assisted_phase                                ? 6
+                                 : is_ptp_l2_test(test)                                                        ? 7
+                                                                                                               : 8;
+            check(group == (position < 2 ? 0 : position < 28 ? 1
+                                           : position < 33   ? 2
+                                           : position < 62   ? 3
+                                           : position < 74   ? 4
+                                           : position < 82   ? 5
+                                           : position < 84   ? 6
+                                           : position < 88   ? 5
+                                           : position < 90   ? 9
+                                           : position < 103  ? 7
+                                                             : 8),
+                  "catalog follows requested transport and assistance groups");
+            check(!assisted_seen || has_assisted_phase, "no test without a fixture phase follows one with a fixture phase");
+            assisted_seen |= has_assisted_phase;
             ++groups[group];
         }
-        check(groups == std::array<unsigned, 8>{{2, 18, 4, 3, 25, 13, 11, 8}},
-              "all eight requested groups contain the expected tests");
-        check(TestOrder[0] == 0 && TestOrder[1] == 10, "both IPv4 and IPv6 pings precede all NTP tests");
-        for (size_t index : {size_t{1}, size_t{2}, size_t{11}, size_t{12}})
+        check(groups == std::array<unsigned, 10>{{2, 26, 5, 29, 12, 12, 2, 13, 12, 2}},
+              "all requested groups contain the expected number of tests");
+        check(std::all_of(l2_seen.begin(), l2_seen.end(), [](bool value)
+                          { return value; }),
+              "all stable PTP L2 engine IDs are present");
+        check(TestCount == 115 && TestOrder[0] == 0 && TestOrder[1] == 1 &&
+                  Tests[30].kind == TestDefinition::Kind::PtpSelectionNtpPolicyLoad &&
+                  Tests[31].kind == TestDefinition::Kind::PtpIpv4NtpTimeConsistency && Tests[31].number == 32 &&
+                  Tests[32].kind == TestDefinition::Kind::PtpIpv6NtpTimeConsistency && Tests[32].number == 33 &&
+                  Tests[33].kind == TestDefinition::Kind::PtpAnnounce &&
+                  Tests[34].kind == TestDefinition::Kind::PtpHardwareTimestamps &&
+                  Tests[62].family == AF_INET && Tests[62].udp_test == ptp_tester::UdpTest::CombinedLoad &&
+                  Tests[63].family == AF_INET && Tests[63].udp_test == ptp_tester::UdpTest::HardwareTimestamps &&
+                  Tests[74].family == AF_INET6 && Tests[74].udp_test == ptp_tester::UdpTest::CombinedLoad &&
+                  Tests[75].family == AF_INET6 && Tests[75].udp_test == ptp_tester::UdpTest::HardwareTimestamps &&
+                  Tests[82].family == AF_UNSPEC && Tests[82].udp_test == ptp_tester::UdpTest::CombinedLoad &&
+                  Tests[83].udp_test == ptp_tester::UdpTest::Simultaneous &&
+                  Tests[84].family == AF_INET6 && Tests[84].udp_test == ptp_tester::UdpTest::HeaderConformance &&
+                  Tests[90].kind == TestDefinition::Kind::PtpSelectionNtpHoldover && Tests[90].number == 91 &&
+                  Tests[91].kind == TestDefinition::Kind::PtpStandbyExpiryUnqualified && Tests[91].number == 92 &&
+                  Tests[92].kind == TestDefinition::Kind::PtpGnssRecovery && Tests[92].number == 93 &&
+                  Tests[101].kind == TestDefinition::Kind::PtpStandbyRecovery && Tests[101].number == 102,
+              "catalog follows requested order with distinct IPv4 and IPv6 timestamp checks");
+        check(ptp_test_id(Tests[31]) == ptp_tester::Test::Ipv4NtpTimeConsistency &&
+                  ptp_test_id(Tests[32]) == ptp_tester::Test::Ipv6NtpTimeConsistency &&
+                  test_involves_ntp(Tests[31]) && test_involves_ntp(Tests[32]) &&
+                  !test_has_assisted_phase(Tests[31]) && !test_has_assisted_phase(Tests[32]),
+              "PTP L2 / NTP time comparisons are unattended NTP-involving L2 tests after the combined-load tests");
+        for (size_t index : {size_t{2}, size_t{3}, size_t{15}, size_t{16}})
             check(std::strstr(Tests[index].description, "rejected") &&
-                  std::strstr(Tests[index].description, "authenticated"),
+                      std::strstr(Tests[index].description, "authenticated"),
                   "standard NTP descriptions explicitly state required-policy rejection and signed controls");
-        for (size_t index : {size_t{3}, size_t{9}, size_t{13}, size_t{19}})
+        for (size_t index : {size_t{4}, size_t{10}, size_t{17}, size_t{23}})
             check(std::strstr(Tests[index].description, "authenticated") &&
-                  std::strstr(Tests[index].description, "required"),
+                      std::strstr(Tests[index].description, "required"),
                   "interleaved and stress descriptions identify their required-policy signed mode");
-        for (size_t index : {size_t{6}, size_t{7}, size_t{8}, size_t{16}, size_t{17}, size_t{18}})
+        for (size_t index : {size_t{7}, size_t{8}, size_t{9}, size_t{20}, size_t{21}, size_t{22}})
             check(std::strstr(Tests[index].description, "before/after controls") != nullptr,
                   "standalone NTP negative-test descriptions disclose their healthy controls");
-        struct ModeCase { ptp_tester::FirmwareMode mode; bool ntp, l2, l3, unknown; };
-        const std::array<ModeCase, 8> modes{{
-            {ptp_tester::FirmwareMode::Unknown, false, false, false, true},
-            {ptp_tester::FirmwareMode::NtpOnly, true, false, false, false},
-            {ptp_tester::FirmwareMode::PtpOnly, false, true, false, false},
-            {ptp_tester::FirmwareMode::PtpL3Only, false, false, true, false},
-            {ptp_tester::FirmwareMode::Combined, true, true, false, false},
-            {ptp_tester::FirmwareMode::NtpPtpL3, true, false, true, false},
-            {ptp_tester::FirmwareMode::PtpL2PtpL3, false, true, true, false},
-            {ptp_tester::FirmwareMode::NtpPtpL2PtpL3, true, true, true, false}
-        }};
+        struct ModeCase
+        {
+            ptp_tester::FirmwareMode mode;
+            bool ntp, l2, l3, unknown;
+        };
+        const std::array<ModeCase, 8> modes{{{ptp_tester::FirmwareMode::Unknown, false, false, false, true},
+                                             {ptp_tester::FirmwareMode::NtpOnly, true, false, false, false},
+                                             {ptp_tester::FirmwareMode::PtpOnly, false, true, false, false},
+                                             {ptp_tester::FirmwareMode::PtpL3Only, false, false, true, false},
+                                             {ptp_tester::FirmwareMode::Combined, true, true, false, false},
+                                             {ptp_tester::FirmwareMode::NtpPtpL3, true, false, true, false},
+                                             {ptp_tester::FirmwareMode::PtpL2PtpL3, false, true, true, false},
+                                             {ptp_tester::FirmwareMode::NtpPtpL2PtpL3, true, true, true, false}}};
         for (const ModeCase &mode : modes)
         {
             TestRequest request{};
@@ -511,36 +715,43 @@ namespace
             {
                 const auto &test = Tests[index];
                 const bool l2 = is_ptp_l2_test(test), l3 = is_ptp_udp_test(test);
-                const bool expected = test.kind == TestDefinition::Kind::Ping ? mode.mode != ptp_tester::FirmwareMode::PtpOnly
-                                    : !l2 && !l3 ? mode.unknown || mode.ntp
-                                    : l2 && test.kind == TestDefinition::Kind::PtpOnly ? mode.mode == ptp_tester::FirmwareMode::PtpOnly
-                                    : test_involves_ntp(test) ? mode.ntp && (l2 ? mode.l2 : mode.l3)
-                                    : mode.unknown || (l2 ? mode.l2 : mode.l3);
-                check(compatible_with_firmware_mode(test, mode.mode) == expected, "firmware mode matrix matches declared services");
+                const bool assisted = requires_manual_action(test.number);
+                const bool expected = test.kind == TestDefinition::Kind::Ping            ? mode.mode != ptp_tester::FirmwareMode::PtpOnly
+                                      : !l2 && !l3                                       ? mode.unknown || mode.ntp
+                                      : l2 && test.kind == TestDefinition::Kind::PtpOnly ? mode.mode == ptp_tester::FirmwareMode::PtpOnly
+                                      : test_involves_ntp(test)                          ? mode.ntp && (l2 ? mode.l2 : mode.l3)
+                                                                                         : mode.unknown || (l2 ? mode.l2 : mode.l3);
+                check(compatible_with_timeserver_mode(test, mode.mode) == expected, "Time Sever mode matrix matches declared services");
                 request.scope = TestRequest::Scope::Ptp;
                 check(test_selected(request, index) == (expected && (l2 || l3)), "all PTP group is the union of both transports");
                 request.scope = TestRequest::Scope::PtpL2;
                 check(test_selected(request, index) == (expected && l2), "PTP L2 group excludes PTP L3 UDP");
                 request.scope = TestRequest::Scope::PtpUnattended;
-                check(test_selected(request, index) == (expected && l2 && !test_requires_operator(test)), "PTP L2 unattended scope");
+                check(test_selected(request, index) == (expected && l2 && !assisted), "PTP L2 unattended scope");
                 request.scope = TestRequest::Scope::PtpAssisted;
-                check(test_selected(request, index) == (expected && l2 && test_requires_operator(test)), "PTP L2 assisted scope");
+                check(test_selected(request, index) == (expected && l2 && assisted), "PTP L2 assisted scope");
                 request.scope = TestRequest::Scope::PtpUdp;
                 check(test_selected(request, index) == (expected && l3), "PTP L3 UDP group excludes PTP L2");
                 request.scope = TestRequest::Scope::PtpUdpUnattended;
-                check(test_selected(request, index) == (expected && l3 && !test_requires_operator(test)), "PTP L3 UDP unattended scope");
+                check(test_selected(request, index) == (expected && l3 && !assisted), "PTP L3 UDP unattended scope");
                 request.scope = TestRequest::Scope::PtpUdpAssisted;
-                check(test_selected(request, index) == (expected && l3 && test_requires_operator(test)), "PTP L3 UDP assisted scope");
+                check(test_selected(request, index) == (expected && l3 && assisted), "PTP L3 UDP assisted scope");
             }
         }
         TestRequest request{};
         request.udp_ipv4_configured = request.udp_ipv6_configured = true;
         request.metadata.mode = ptp_tester::FirmwareMode::PtpOnly;
         request.scope = TestRequest::Scope::Ptp;
-        check(!test_selected(request, NtpTestCount + static_cast<size_t>(ptp_tester::Test::SelectionNtpHoldover)) &&
-              !test_selected(request, NtpTestCount + static_cast<size_t>(ptp_tester::Test::SelectionNtpPolicyLoad)) &&
-              test_selected(request, NtpTestCount + static_cast<size_t>(ptp_tester::Test::PtpOnly)),
-              "combined-load scenarios are excluded from PTP-only firmware without excluding its dedicated test");
+        check(!test_selected(request, 90) && !test_selected(request, 30) &&
+                  !test_selected(request, 31) && !test_selected(request, 32) &&
+                  test_selected(request, 42),
+              "combined-load and NTP time-comparison scenarios are excluded from PTP-only firmware without excluding its dedicated test");
+        request.metadata.mode = ptp_tester::FirmwareMode::Combined;
+        check(test_selected(request, 31) && test_selected(request, 32),
+              "PTP L2 / NTP time comparisons run in firmware that includes both NTP and PTP L2");
+        request.metadata.mode = ptp_tester::FirmwareMode::NtpPtpL3;
+        check(!test_selected(request, 31) && !test_selected(request, 32),
+              "PTP L2 / NTP time comparisons are excluded when firmware lacks PTP L2");
         request.metadata.mode = ptp_tester::FirmwareMode::NtpPtpL2PtpL3;
         request.scope = TestRequest::Scope::Ptp;
         for (bool ipv4 : {false, true})
@@ -548,10 +759,13 @@ namespace
             {
                 request.udp_ipv4_configured = ipv4;
                 request.udp_ipv6_configured = ipv6;
-                for (size_t index = NtpTestCount + PtpL2TestCount; index < TestCount; ++index)
+                for (size_t index = 0; index < TestCount; ++index)
                 {
                     const auto &test = Tests[index];
-                    const bool configured = test.family == AF_INET ? ipv4 : test.family == AF_INET6 ? ipv6 : ipv4 && ipv6;
+                    if (!is_ptp_udp_test(test))
+                        continue;
+                    const bool configured = test.family == AF_INET ? ipv4 : test.family == AF_INET6 ? ipv6
+                                                                                                    : ipv4 && ipv6;
                     check(test_selected(request, index) == configured, "blank UDP addresses disable that family and dual-stack scenarios");
                     request.scope = TestRequest::Scope::Individual;
                     request.index = static_cast<int>(index);
@@ -566,11 +780,17 @@ int main()
 {
     try
     {
-        prompt_polling_and_scope();
-        interruption_and_skip();
-        both_opt_ins();
+        if (AutomateAssistedTesting)
+            dual_relay_automation();
+        else
+        {
+            prompt_polling_and_scope();
+            interruption_and_skip();
+            both_opt_ins();
+        }
         catalog_and_dispatch();
-        std::printf("PASS: PTP assistance/catalog: 4 groups, %zu assertions, 0 failures\n", s_assertions);
+        std::printf("PASS: PTP assistance/catalog (%s mode): %zu assertions, 0 failures\n",
+                    AutomateAssistedTesting ? "relay" : "manual", s_assertions);
         return 0;
     }
     catch (const std::exception &error)

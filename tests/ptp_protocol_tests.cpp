@@ -41,16 +41,22 @@ namespace
 
     Bytes golden(uint8_t type, uint8_t minor = 1, uint16_t sequence = 0x1234)
     {
-        const size_t length = type == 11 ? 64 : type == 9 ? 54 : 44;
+        const size_t length = type == 11 ? 64 : type == 9 ? 54
+                                                          : 44;
         Bytes bytes(length, 0);
         bytes[0] = type;
         bytes[1] = static_cast<uint8_t>((minor << 4) | 2);
         put(bytes, 2, length, 2);
         bytes[4] = Domain;
-        put(bytes, 6, type == 0 ? TwoStepFlag : type == 11 ? 0x003c : 0, 2);
+        put(bytes, 6, type == 0 ? TwoStepFlag : type == 11 ? 0x003c
+                                                           : 0,
+            2);
         std::copy(Master.begin(), Master.end(), bytes.begin() + 20);
         put(bytes, 30, sequence, 2);
-        bytes[32] = type == 0 ? 0 : type == 1 ? 1 : type == 8 ? 2 : type == 9 ? 3 : 5;
+        bytes[32] = type == 0 ? 0 : type == 1 ? 1
+                                : type == 8   ? 2
+                                : type == 9   ? 3
+                                              : 5;
         bytes[33] = 0x7f;
         stamp(bytes, 34, 0x010203040506ULL, 123456789);
         if (type == 9)
@@ -111,9 +117,11 @@ namespace
                 {
                     check(message.flags == 0x003c && message.utc_offset == 37, "announce time properties decoded");
                     check(message.priority1 == 128 && message.priority2 == 129 && message.clock_class == 6 &&
-                          message.accuracy == 0x21 && message.variance == 0x1234, "announce quality decoded");
+                              message.accuracy == 0x21 && message.variance == 0x1234,
+                          "announce quality decoded");
                     check(message.steps == 2 && message.time_source == 0x20 &&
-                          std::equal(Master.begin(), Master.begin() + 8, message.grandmaster), "announce topology decoded");
+                              std::equal(Master.begin(), Master.begin() + 8, message.grandmaster),
+                          "announce topology decoded");
                 }
             }
         }
@@ -202,7 +210,10 @@ namespace
         check(auth.initialize(0x1234, Key, 7), "version compatibility synthetic key initialized");
         for (const uint8_t type : {uint8_t{11}, uint8_t{8}, uint8_t{9}, uint8_t{1}, uint8_t{0}})
         {
-            const uint8_t legacy_control = type == 0 ? 0 : type == 1 ? 1 : type == 8 ? 2 : type == 9 ? 3 : 5;
+            const uint8_t legacy_control = type == 0 ? 0 : type == 1 ? 1
+                                                       : type == 8   ? 2
+                                                       : type == 9   ? 3
+                                                                     : 5;
             for (const uint8_t minor : {uint8_t{0}, uint8_t{1}})
             {
                 for (const uint8_t control : {uint8_t{0}, legacy_control, uint8_t{0x7f}, uint8_t{0xff}})
@@ -218,7 +229,8 @@ namespace
                     check(auth.append(bytes.data(), bytes.size(), length), "v2.1 control fixture signed");
                     Message message{};
                     check(parse_message(bytes.data(), length, Domain, message, &auth) == ParseResult::Valid &&
-                              message.authenticated, "signed zero, legacy and arbitrary v2.1 controls verified");
+                              message.authenticated,
+                          "signed zero, legacy and arbitrary v2.1 controls verified");
                     bytes[32] ^= 1;
                     check(parse_message(bytes.data(), length, Domain, message, &auth) == ParseResult::AuthenticationInvalid,
                           "ignored v2.1 control field remains covered by authentication");
@@ -462,6 +474,35 @@ namespace
               "removing general RX timestamp requirement does not weaken response matching");
     }
 
+    void measurement_fallback()
+    {
+        Pair pair{};
+        pair.follow.timestamp = {100, 0};
+        pair.reception = packet_at(1000000, 0);
+        pair.reception.timestamp = {100, 0};
+        Message response{};
+        response.timestamp = {100, 1200000};
+        Measurement measurement{};
+        check(calculate_fallback_measurement(pair, {100, 1000000}, 1001000, true, response, measurement) &&
+                  measurement.mean_path_delay_ns == 100000,
+              "two hardware timestamps use PHC for path delay");
+        for (bool receive_hardware : {false, true})
+            for (bool transmit_hardware : {false, true})
+            {
+                pair.reception.hardware_timestamp = receive_hardware;
+                const Timestamp transmit = transmit_hardware ? Timestamp{100, 1000000} : Timestamp{};
+                check(calculate_fallback_measurement(pair, transmit, 1001000, transmit_hardware, response, measurement) &&
+                          measurement.mean_path_delay_ns == 100000,
+                      "missing either hardware timestamp uses coherent software clock for both local events");
+            }
+        response.timestamp = {100, 500000};
+        check(!calculate_fallback_measurement(pair, {100, 1000000}, 1001000, true, response, measurement),
+              "invalid path delay remains a failure with hardware timestamps");
+        pair.reception.hardware_timestamp = false;
+        check(!calculate_fallback_measurement(pair, {}, 1001000, false, response, measurement),
+              "invalid path delay remains a failure with software timestamps");
+    }
+
     void pairing()
     {
         const Message sync = parse_valid(golden(0));
@@ -471,9 +512,11 @@ namespace
         check(!match_pair(pairs, sync, packet_at(100), completed), "sync waits for follow-up");
         check(match_pair(pairs, follow, packet_at(101), completed), "ordered pair completed");
         check(completed.sync_seen && completed.follow_seen && completed.sequence == sync.sequence &&
-              completed.reception.received_us == 100 && completed.reception.timestamp.nanoseconds == 100,
+                  completed.reception.received_us == 100 && completed.reception.timestamp.nanoseconds == 100,
               "completed pair retains Sync reception");
-        check(std::none_of(pairs.begin(), pairs.end(), [](const Pair &pair) { return pair.occupied; }), "completed slot cleared");
+        check(std::none_of(pairs.begin(), pairs.end(), [](const Pair &pair)
+                           { return pair.occupied; }),
+              "completed slot cleared");
         check(!match_pair(pairs, follow, packet_at(200), completed), "follow-up waits for Sync");
         check(match_pair(pairs, sync, packet_at(201, 321), completed), "misordered pair completed");
         check(completed.first_us == 200 && completed.reception.timestamp.nanoseconds == 321, "misordered reception is Sync");
@@ -512,7 +555,8 @@ namespace
                 pairs = {};
                 check(!match_pair(pairs, follow_first ? follow : sync, packet_at(100), completed), "expiration setup");
                 check(match_pair(pairs, follow_first ? sync : follow, packet_at(100 + elapsed), completed) ==
-                      (elapsed == PairLifetimeUs), "expiration inclusive boundary");
+                          (elapsed == PairLifetimeUs),
+                      "expiration inclusive boundary");
             }
         }
         pairs = {};
@@ -526,14 +570,18 @@ namespace
         pairs = {};
         for (uint16_t sequence = 1; sequence <= 5; ++sequence)
             check(!match_pair(pairs, parse_valid(golden(0, 1, sequence)), packet_at(sequence), completed), "bounded cache insertion");
-        check(std::none_of(pairs.begin(), pairs.end(), [](const Pair &pair) { return pair.sequence == 1; }), "oldest cache entry evicted");
+        check(std::none_of(pairs.begin(), pairs.end(), [](const Pair &pair)
+                           { return pair.sequence == 1; }),
+              "oldest cache entry evicted");
         check(match_pair(pairs, parse_valid(golden(8, 1, 5)), packet_at(6), completed), "newest cache entry retained");
         pairs = {};
         auto one_step = sync;
         one_step.flags = 0;
         check(!match_pair(pairs, one_step, packet_at(1), completed), "one-step Sync ignored");
         check(!match_pair(pairs, parse_valid(golden(9)), packet_at(2), completed), "nonpair message ignored");
-        check(std::none_of(pairs.begin(), pairs.end(), [](const Pair &pair) { return pair.occupied; }), "ignored messages do not allocate");
+        check(std::none_of(pairs.begin(), pairs.end(), [](const Pair &pair)
+                           { return pair.occupied; }),
+              "ignored messages do not allocate");
     }
 
     void delay_exchange()
@@ -586,7 +634,7 @@ namespace
                 check(parse_message(guarded.data() + 15, 46, Domain, request) == ParseResult::Valid,
                       "generated request parses with Ethernet padding");
                 check(request.sequence == sequence && request.minor_version == minor && request.timestamp.seconds == 0 &&
-                      request.timestamp.nanoseconds == 0 && std::equal(Requester.begin(), Requester.end(), request.source),
+                          request.timestamp.nanoseconds == 0 && std::equal(Requester.begin(), Requester.end(), request.source),
                       "request fields round trip");
                 auto wrapped = response;
                 wrapped.sequence = sequence;
@@ -699,25 +747,18 @@ namespace
             {Mutation::InconsistentLength, "messageLength", 60, ParseResult::Malformed, {{17, 64}}},
             {Mutation::Oversized, "oversized", 270, ParseResult::Unsupported, {{16, 1}, {17, 0}}},
             {Mutation::ExtraTlv, "extra-TLV", 62, ParseResult::Unsupported, {{17, 48}, {58, 0x12}, {59, 0x34}}},
-            {Mutation::AuthenticationTlv, "authentication-TLV-unsupported", 62, ParseResult::AuthenticationUnsupported,
-             {{17, 48}, {58, 0x80}, {59, 9}}},
+            {Mutation::AuthenticationTlv, "authentication-TLV-unsupported", 62, ParseResult::AuthenticationUnsupported, {{17, 48}, {58, 0x80}, {59, 9}}},
             {Mutation::TruncatedTlv, "truncated-TLV", 60, ParseResult::Malformed, {{17, 46}, {58, 0x12}}},
             {Mutation::OddTlv, "odd-TLV", 64, ParseResult::Malformed, {{17, 50}, {58, 0x12}, {59, 0x34}, {61, 1}}},
-            {Mutation::OverrunningTlv, "overrunning-TLV", 64, ParseResult::Malformed,
-             {{17, 50}, {58, 0x12}, {59, 0x34}, {61, 4}}},
-            {Mutation::ZeroIdentity, "zero-clock", 60, ParseResult::Malformed,
-             {{34, 0}, {35, 0}, {36, 0}, {37, 0}, {38, 0}, {39, 0}, {40, 0}, {41, 0}}},
-            {Mutation::OnesIdentity, "ones-clock", 60, ParseResult::Malformed,
-             {{34, 255}, {35, 255}, {36, 255}, {37, 255}, {38, 255}, {39, 255}, {40, 255}, {41, 255}}},
+            {Mutation::OverrunningTlv, "overrunning-TLV", 64, ParseResult::Malformed, {{17, 50}, {58, 0x12}, {59, 0x34}, {61, 4}}},
+            {Mutation::ZeroIdentity, "zero-clock", 60, ParseResult::Malformed, {{34, 0}, {35, 0}, {36, 0}, {37, 0}, {38, 0}, {39, 0}, {40, 0}, {41, 0}}},
+            {Mutation::OnesIdentity, "ones-clock", 60, ParseResult::Malformed, {{34, 255}, {35, 255}, {36, 255}, {37, 255}, {38, 255}, {39, 255}, {40, 255}, {41, 255}}},
             {Mutation::ZeroPort, "zero-port", 60, ParseResult::Malformed, {{43, 0}}},
             {Mutation::ReservedPort, "reserved-port", 60, ParseResult::Malformed, {{42, 255}, {43, 255}}},
-            {Mutation::OwnIdentity, "target-clock", 60, ParseResult::Valid,
-             {{34, 0x10}, {35, 0x20}, {36, 0x30}, {37, 0xff}, {38, 0xfe}, {39, 0x40}, {40, 0x50}, {41, 0x60}}},
-            {Mutation::InvalidNanoseconds, "nanoseconds", 60, ParseResult::Malformed,
-             {{54, 0x3b}, {55, 0x9a}, {56, 0xca}, {57, 0}}},
+            {Mutation::OwnIdentity, "target-clock", 60, ParseResult::Valid, {{34, 0x10}, {35, 0x20}, {36, 0x30}, {37, 0xff}, {38, 0xfe}, {39, 0x40}, {40, 0x50}, {41, 0x60}}},
+            {Mutation::InvalidNanoseconds, "nanoseconds", 60, ParseResult::Malformed, {{54, 0x3b}, {55, 0x9a}, {56, 0xca}, {57, 0}}},
             {Mutation::PositiveCorrection, "positive-correction", 60, ParseResult::Valid, {{29, 1}}},
-            {Mutation::NegativeCorrection, "negative-correction", 60, ParseResult::Valid,
-             {{22, 255}, {23, 255}, {24, 255}, {25, 255}, {26, 255}, {27, 255}, {28, 255}, {29, 255}}},
+            {Mutation::NegativeCorrection, "negative-correction", 60, ParseResult::Valid, {{22, 255}, {23, 255}, {24, 255}, {25, 255}, {26, 255}, {27, 255}, {28, 255}, {29, 255}}},
             {Mutation::WrongDestination, "destination-filter", 60, ParseResult::Valid, {{0, 3}, {5, 1}}},
             {Mutation::Vlan, "VLAN-filter", 64, ParseResult::Valid, {}},
             {Mutation::Padding, "legal-padding", 60, ParseResult::Valid, {{58, 0xa5}, {59, 0x5a}}},
@@ -731,8 +772,7 @@ namespace
             1, 0x1b, 0x19, 0, 0, 0, 2, 0x11, 0x22, 0x33, 0x44, 0x55, 0x88, 0xf7,
             1, 2, 0, 44, Domain, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
             2, 0x11, 0x22, 0xff, 0xfe, 0x33, 0x44, 0x55, 0, 1, 0x12, 0x34, 1, 0x7f,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
-        };
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
         check(baseline.size() == 60, "independent baseline has minimum Ethernet size");
         for (size_t index = 0; index < std::size(fixtures); ++index)
         {
@@ -780,8 +820,8 @@ namespace
                         for (bool interrupted : {false, true})
                             for (uint32_t drops : {0U, 1U, std::numeric_limits<uint32_t>::max()})
                             {
-                                const Result result = !before || !after || interrupted || drops != 0 ? Result::CouldNotRun :
-                                                      response == expected ? Result::Pass : Result::Fail;
+                                const Result result = !before || !after || interrupted || drops != 0 ? Result::CouldNotRun : response == expected ? Result::Pass
+                                                                                                                                                  : Result::Fail;
                                 check(classify_negative(before, after, response, expected, interrupted, drops) == result,
                                       "negative classification requires both probes; interruption/drop overrides pass and fail");
                             }
@@ -831,8 +871,7 @@ namespace
             if (mutation == Mutation::Control)
             {
                 Message message{};
-                check(frame[46] == 5 && parse_message(frame.data() + 14, message_length, Domain, message, &auth) ==
-                          ParseResult::Valid && message.authenticated, "signed deprecated-control probe is a positive control");
+                check(frame[46] == 5 && parse_message(frame.data() + 14, message_length, Domain, message, &auth) == ParseResult::Valid && message.authenticated, "signed deprecated-control probe is a positive control");
                 check(!mutation_expects_response(mutation, 0), "the same control mutation remains negative in v2.0");
             }
         }
@@ -884,12 +923,24 @@ namespace
                 auto changed = message;
                 switch (field)
                 {
-                case 0: changed.type = 0; break;
-                case 1: changed.clock_class = 6; break;
-                case 2: changed.accuracy = 0x21; break;
-                case 3: changed.variance = 0; break;
-                case 4: changed.steps = 1; break;
-                case 5: changed.time_source = 0x20; break;
+                case 0:
+                    changed.type = 0;
+                    break;
+                case 1:
+                    changed.clock_class = 6;
+                    break;
+                case 2:
+                    changed.accuracy = 0x21;
+                    break;
+                case 3:
+                    changed.variance = 0;
+                    break;
+                case 4:
+                    changed.steps = 1;
+                    break;
+                case 5:
+                    changed.time_source = 0x20;
+                    break;
                 }
                 check(!conservative_properties(changed), "each conservative field independently required");
             }
@@ -964,12 +1015,24 @@ namespace
                 auto changed = message;
                 switch (field)
                 {
-                case 0: changed.type = 0; break;
-                case 1: changed.clock_class = 6; break;
-                case 2: changed.accuracy = 0x21; break;
-                case 3: changed.variance = 0; break;
-                case 4: changed.steps = 1; break;
-                case 5: changed.time_source = 0xa0; break;
+                case 0:
+                    changed.type = 0;
+                    break;
+                case 1:
+                    changed.clock_class = 6;
+                    break;
+                case 2:
+                    changed.accuracy = 0x21;
+                    break;
+                case 3:
+                    changed.variance = 0;
+                    break;
+                case 4:
+                    changed.steps = 1;
+                    break;
+                case 5:
+                    changed.time_source = 0xa0;
+                    break;
                 }
                 check(!supported_properties(changed), "GNSS PTP/TAI policy still checks each clock-quality field");
             }
@@ -1017,15 +1080,32 @@ namespace
             auto observation = healthy;
             switch (fault)
             {
-            case 0: observation.pairs = 2; break;
-            case 1: observation.responses = 2; break;
-            case 2: observation.delay.count = 2; break;
-            case 3: observation.missing = 1; break;
-            case 4: observation.sequence_gaps = 1; break;
-            case 5: observation.response_loss = 1; break;
-            case 6: observation.timestamp_failures = 1; break;
-            case 7: observation.unusable = 1; break;
-            case 8: break;
+            case 0:
+                observation.pairs = 2;
+                break;
+            case 1:
+                observation.responses = 2;
+                break;
+            case 2:
+                observation.delay.count = 2;
+                break;
+            case 3:
+                observation.missing = 1;
+                break;
+            case 4:
+                observation.sequence_gaps = 1;
+                break;
+            case 5:
+                observation.response_loss = 1;
+                break;
+            case 6:
+                observation.timestamp_failures = 1;
+                break;
+            case 7:
+                observation.unusable = 1;
+                break;
+            case 8:
+                break;
             }
             const bool protocol_fault = fault == 8;
             const Result expected = fault == 6 || fault == 7 ? Result::CouldNotRun : Result::Fail;
@@ -1067,8 +1147,9 @@ namespace
             check(!observe(observation, 0, 10, 103, completed) && !observe(observation, 8, 10, 104, completed),
                   "both halves of completed pair suppressed");
             check(observation.pairs == 1 && observation.duplicates == 3 && observation.unmatched == 0 &&
-                  observation.missing == 0 && observation.expired == 0 && observation.sequence_gaps == 0 &&
-                  observation.out_of_order == (follow_first ? 1U : 0U), "duplicate and message reordering counters independent");
+                      observation.missing == 0 && observation.expired == 0 && observation.sequence_gaps == 0 &&
+                      observation.out_of_order == (follow_first ? 1U : 0U),
+                  "duplicate and message reordering counters independent");
             check(completed.reception.received_us == (follow_first ? 102 : 100), "duplicates never replace original Sync timestamp");
             observation.expire(200, true);
             check(observation.missing == 0, "completed duplicates leave no pending halves");
@@ -1082,7 +1163,8 @@ namespace
             check(observe(observation, 8, sequence, ++now, completed), "sequence progression pair completes");
         }
         check(observation.pairs == 6 && observation.sequence_gaps == 1 && observation.out_of_order == 1 &&
-              observation.last_sequence == 3 && observation.missing == 0, "wrap, gap and late completed pair counted distinctly");
+                  observation.last_sequence == 3 && observation.missing == 0,
+              "wrap, gap and late completed pair counted distinctly");
         Observation bounded{};
         for (uint16_t sequence = 0; sequence < 130; ++sequence)
         {
@@ -1105,14 +1187,16 @@ namespace
                   "exact pair lifetime remains eligible");
             observation.expire(101 + PairLifetimeUs);
             check(observation.unmatched == 1 && observation.missing == 1 && observation.expired == 1 &&
-                  observation.out_of_order == 0, "timeout counted separately from reordering");
+                      observation.out_of_order == 0,
+                  "timeout counted separately from reordering");
             observation.expire(102 + PairLifetimeUs, true);
             check(observation.missing == 1, "expired half counted only once");
             Observation unfinished{};
             check(!observe(unfinished, type, 2, 200, completed), "window-ending half pending");
             unfinished.expire(201, true);
             check(unfinished.unmatched == 1 && unfinished.missing == 1 && unfinished.expired == 0 &&
-                  unfinished.out_of_order == 0, "window finish is missing and unmatched, not a timeout");
+                      unfinished.out_of_order == 0,
+                  "window finish is missing and unmatched, not a timeout");
         }
         Observation full{};
         for (uint16_t sequence = 1; sequence <= 5; ++sequence)
@@ -1171,7 +1255,7 @@ namespace
         }
         check(!in_window(100, 100, 100) && !in_window(100, 200, 100), "empty and reversed windows exclude packets");
         check(in_window(std::numeric_limits<int64_t>::min(), std::numeric_limits<int64_t>::min(), 0) &&
-              !in_window(std::numeric_limits<int64_t>::max(), 0, std::numeric_limits<int64_t>::max()),
+                  !in_window(std::numeric_limits<int64_t>::max(), 0, std::numeric_limits<int64_t>::max()),
               "window comparisons do not overflow at signed boundaries");
     }
 
@@ -1227,7 +1311,7 @@ namespace
             second.sequence = 2;
             const ParseResult result = parse_message(bytes.data(), bytes.size(), Domain, first);
             check(parse_message(bytes.data(), bytes.size(), Domain, second) == result &&
-                  first.sequence == second.sequence && first.type == second.type && first.correction == second.correction,
+                      first.sequence == second.sequence && first.type == second.type && first.correction == second.correction,
                   "bounded random corpus parses deterministically and resets output");
             check(result != ParseResult::Valid, "fixed-seed random malformed corpus rejected");
             ++rejected;
@@ -1284,21 +1368,21 @@ namespace
         check(policy_prerequisite(Test::ForeignAnnounce, config) == nullptr, "valid policy usable without removed image/confirmation controls");
         check(policy_prerequisite(Test::RankingPrecedence, config) == nullptr, "ranked policy permits ranking precedence");
         check(requires_suppression_opt_in(Test::RankingPrecedence) && requires_suppression_opt_in(Test::ForeignAnnounce) &&
-              requires_suppression_opt_in(Test::SourceIsolation) && requires_suppression_opt_in(Test::SequencePolicy) &&
-              requires_suppression_opt_in(Test::DatasetChanges) && requires_suppression_opt_in(Test::MultipleMasters) &&
-              requires_suppression_opt_in(Test::IntervalExpiry) &&
-              requires_suppression_opt_in(Test::StandbyRecovery) &&
-              !requires_suppression_opt_in(Test::Announce),
+                  requires_suppression_opt_in(Test::SourceIsolation) && requires_suppression_opt_in(Test::SequencePolicy) &&
+                  requires_suppression_opt_in(Test::DatasetChanges) && requires_suppression_opt_in(Test::MultipleMasters) &&
+                  requires_suppression_opt_in(Test::IntervalExpiry) &&
+                  requires_suppression_opt_in(Test::StandbyRecovery) &&
+                  !requires_suppression_opt_in(Test::Announce),
               "ranking uses the existing foreign-candidate opt-in and cleanup gates");
         check(policy_prerequisite(Test::IntervalExpiry, config) == nullptr, "ranked interval scenarios use validated policy");
         check(policy_prerequisite(Test::DatasetChanges, config) == nullptr &&
-              policy_prerequisite(Test::MultipleMasters, config) == nullptr,
+                  policy_prerequisite(Test::MultipleMasters, config) == nullptr,
               "ranked dataset and overlapping-master scenarios use validated policy");
         check(policy_prerequisite(Test::StandbyRecovery, config) == nullptr,
               "standby GNSS interaction uses the validated ranked policy");
         config.policy.capacity = 1;
         check(policy_prerequisite(Test::DatasetChanges, config) == nullptr &&
-              policy_prerequisite(Test::MultipleMasters, config) != nullptr,
+                  policy_prerequisite(Test::MultipleMasters, config) != nullptr,
               "one candidate slot supports dataset changes but cannot certify two overlapping qualified masters");
         config.policy.capacity = 2;
         check(policy_prerequisite(Test::MultipleMasters, config) == nullptr, "two slots suffice without capacity stress");
@@ -1306,7 +1390,7 @@ namespace
         check(policy_prerequisite(Test::SequencePolicy, config) == nullptr, "legacy has explicit sequence-refresh expectations");
         check(policy_prerequisite(Test::IntervalExpiry, config) == nullptr, "legacy interval scenarios have fixed-timeout expectations");
         check(policy_prerequisite(Test::DatasetChanges, config) != nullptr &&
-              policy_prerequisite(Test::MultipleMasters, config) != nullptr,
+                  policy_prerequisite(Test::MultipleMasters, config) != nullptr,
               "legacy global suppression has no ranked requalification or independent candidate-lifetime contract");
         check(policy_prerequisite(Test::StandbyRecovery, config) != nullptr,
               "standby interaction never assumes ranked reset semantics on a legacy DUT");
@@ -1318,7 +1402,8 @@ namespace
         check(policy_prerequisite(Test::SequencePolicy, config) != nullptr, "sequence tests never guess an unknown selection policy");
         check(policy_prerequisite(Test::IntervalExpiry, config) != nullptr, "interval tests never guess an unknown selection policy");
         check(policy_prerequisite(Test::DatasetChanges, config) != nullptr &&
-              policy_prerequisite(Test::MultipleMasters, config) != nullptr, "new scenarios never guess unknown policy");
+                  policy_prerequisite(Test::MultipleMasters, config) != nullptr,
+              "new scenarios never guess unknown policy");
         check(policy_prerequisite(Test::StandbyRecovery, config) != nullptr, "standby interaction rejects unknown policy");
         config.policy = valid;
         Message advertised = parse_valid(golden(11, 0));
@@ -1338,7 +1423,8 @@ namespace
         check(policy_prerequisite(Test::SequencePolicy, config) != nullptr, "sequence policy requires matching domain");
         check(policy_prerequisite(Test::IntervalExpiry, config) != nullptr, "interval policy requires matching domain");
         check(policy_prerequisite(Test::DatasetChanges, config) != nullptr &&
-              policy_prerequisite(Test::MultipleMasters, config) != nullptr, "new scenarios require matching domain");
+                  policy_prerequisite(Test::MultipleMasters, config) != nullptr,
+              "new scenarios require matching domain");
         check(policy_prerequisite(Test::StandbyRecovery, config) != nullptr, "standby interaction requires matching domain");
         config.domain = Domain;
         for (AuthenticationMode mode : {AuthenticationMode::Mixed, AuthenticationMode::Required})
@@ -1355,7 +1441,8 @@ namespace
             check(policy_prerequisite(Test::SequencePolicy, config) == nullptr, "separate PTP key permits signed sequence probes");
             check(policy_prerequisite(Test::IntervalExpiry, config) == nullptr, "separate PTP key permits signed interval probes");
             check(policy_prerequisite(Test::DatasetChanges, config) == nullptr &&
-                  policy_prerequisite(Test::MultipleMasters, config) == nullptr, "new scenarios support mixed and required authentication");
+                      policy_prerequisite(Test::MultipleMasters, config) == nullptr,
+                  "new scenarios support mixed and required authentication");
             check(policy_prerequisite(Test::StandbyRecovery, config) == nullptr,
                   "standby interaction signs foreign refreshes under mixed/required policy");
             config.key_id = 0;
@@ -1377,10 +1464,10 @@ namespace
         check(std::string(compare_rank(better, local).field) == "priority1", "independent rank evidence identifies deciding field");
         check(ranked_dataset(local, false, worse) && worse.priority1 == 129, "inferior dataset generated independently");
         check(ranked_source_dataset(local, true, Requester.data(), better) && better.priority1 == 127 &&
-              std::memcmp(better.grandmaster, Requester.data(), 8) == 0,
+                  std::memcmp(better.grandmaster, Requester.data(), 8) == 0,
               "rejected controls are demonstrably better candidates with phase-specific synthetic grandmasters");
         check(ranked_source_dataset(local, true, local.grandmaster, better) &&
-              std::memcmp(better.grandmaster, local.grandmaster, 8) != 0,
+                  std::memcmp(better.grandmaster, local.grandmaster, 8) != 0,
               "source-derived grandmaster collision cannot turn a better-master control into ignored self reflection");
         check(ranked_dataset(local, true, better, true) && compare_rank(better, local).order < 0, "winning GM identity tie-break");
         check(ranked_dataset(local, false, worse, true) && compare_rank(worse, local).order > 0, "losing GM identity tie-break");
@@ -1390,12 +1477,24 @@ namespace
             Message left = local;
             switch (field)
             {
-            case 0: --left.priority1; break;
-            case 1: --left.clock_class; break;
-            case 2: left.accuracy = 0x31; break;
-            case 3: --left.variance; break;
-            case 4: --left.priority2; break;
-            case 5: check(change_identity(left.grandmaster, true), "identity decrement possible"); break;
+            case 0:
+                --left.priority1;
+                break;
+            case 1:
+                --left.clock_class;
+                break;
+            case 2:
+                left.accuracy = 0x31;
+                break;
+            case 3:
+                --left.variance;
+                break;
+            case 4:
+                --left.priority2;
+                break;
+            case 5:
+                check(change_identity(left.grandmaster, true), "identity decrement possible");
+                break;
             }
             check(compare_rank(left, local).order < 0 && compare_rank(local, left).order > 0, "both comparison directions");
         }
@@ -1422,8 +1521,9 @@ namespace
         set_foreign_dataset(frame.data() + 1, better, -7);
         const uint8_t *message = frame.data() + 15;
         check(message[33] == 0xf9 && message[47] == 127 && message[48] == 248 &&
-              message[49] == 0xfe && message[50] == 255 && message[51] == 255 &&
-              message[52] == 128 && read16(message + 30) == 65535, "independent Announce field bytes");
+                  message[49] == 0xfe && message[50] == 255 && message[51] == 255 &&
+                  message[52] == 128 && read16(message + 30) == 65535,
+              "independent Announce field bytes");
         check(std::memcmp(message + 53, better.grandmaster, 8) == 0, "explicit grandmaster on wire");
         check(frame.front() == 0xcd && frame.back() == 0xcd, "dataset builder bounded to Announce frame");
     }
@@ -1434,16 +1534,18 @@ namespace
         Message original{};
         Message changed{};
         check(ranked_source_dataset(local, true, Requester.data(), original) &&
-              changed_grandmaster_dataset(local, original, changed), "two non-self strictly better datasets available");
+                  changed_grandmaster_dataset(local, original, changed),
+              "two non-self strictly better datasets available");
         check(original.priority1 == 127 && changed.priority1 == 127 &&
-              std::memcmp(original.grandmaster, Requester.data(), 8) == 0 &&
-              changed.grandmaster[7] == 0x54, "exact independent same-source GM A/B fixture");
+                  std::memcmp(original.grandmaster, Requester.data(), 8) == 0 &&
+                  changed.grandmaster[7] == 0x54,
+              "exact independent same-source GM A/B fixture");
         Message reflected = original;
         std::memcpy(reflected.grandmaster, local.grandmaster, 8);
         check(reflected.priority1 < local.priority1 && compare_rank(reflected, local).order < 0,
               "self-GM rejection cannot be mistaken for rejection of an inferior candidate");
         for (AuthenticationMode authentication : {AuthenticationMode::Disabled, AuthenticationMode::Mixed,
-                                                   AuthenticationMode::Required})
+                                                  AuthenticationMode::Required})
         {
             Config config{};
             config.policy = policy_fixture();
@@ -1459,23 +1561,23 @@ namespace
                 make_foreign_announce(packet.frame, Requester.data(), Requester.data(), Domain, ++sequence);
                 set_foreign_dataset(packet.frame, dataset, 3);
                 check(std::memcmp(packet.frame + 34, Requester.data(), 10) == 0 &&
-                      packet.frame[61] == 127 && packet.frame[47] == 3 &&
-                      std::memcmp(packet.frame + 67, dataset.grandmaster, 8) == 0,
+                          packet.frame[61] == 127 && packet.frame[47] == 3 &&
+                          std::memcmp(packet.frame + 67, dataset.grandmaster, 8) == 0,
                       "only GM changes: exact source, rank, advertised interval and GM wire offsets");
                 size_t length = 64;
                 if (authentication != AuthenticationMode::Disabled)
                 {
                     packet.frame[15] = 0x12;
                     check(auth.append(packet.frame + 14, MaxMessageSize, length) &&
-                          auth.verify(packet.frame + 14, length) == AuthResult::Valid,
+                              auth.verify(packet.frame + 14, length) == AuthResult::Valid,
                           "changed and self-reflected grandmasters retain valid authentication");
                 }
                 packet.length = static_cast<uint16_t>(14 + length);
                 Message decoded{};
                 check(parse_config_message(packet, config, auth, decoded) == ParseResult::Valid &&
-                      decoded.sequence == sequence && decoded.priority1 == 127 &&
-                      std::memcmp(decoded.source, Requester.data(), 10) == 0 &&
-                      std::memcmp(decoded.grandmaster, dataset.grandmaster, 8) == 0,
+                          decoded.sequence == sequence && decoded.priority1 == 127 &&
+                          std::memcmp(decoded.source, Requester.data(), 10) == 0 &&
+                          std::memcmp(decoded.grandmaster, dataset.grandmaster, 8) == 0,
                       "all three dataset probes decode without accidentally changing the transmitter identity");
             }
             check(sequence == 0, "dataset changes keep fresh source sequences through rollover");
@@ -1488,7 +1590,7 @@ namespace
         std::memset(minimum.grandmaster, 0, 8);
         minimum.grandmaster[7] = 2;
         check(ranked_dataset(minimum, true, original) && original.grandmaster[7] == 1 &&
-              !changed_grandmaster_dataset(minimum, original, changed),
+                  !changed_grandmaster_dataset(minimum, original, changed),
               "single better identity at the minimum cannot fabricate a second non-self master");
         Message upper = local;
         upper.priority1 = 127;
@@ -1505,7 +1607,7 @@ namespace
         IntervalTiming timing{};
         int8_t logarithm = 0;
         check(selection_timing(config, logarithm, timing) && logarithm == 3 &&
-              timing.check_us == 1250000 && timing.recovery_us == 6000000,
+                  timing.check_us == 1250000 && timing.recovery_us == 6000000,
               "default new scenarios select a decisive 24-second candidate lifetime");
         const int64_t lifetime = candidate_lifetime_us(config.policy, logarithm);
         check(lifetime == 24000000, "exact selected lifetime, not eventual-recovery-only testing");
@@ -1530,11 +1632,13 @@ namespace
         Message worse{};
         const Message local = parse_valid(golden(11, 0));
         check(ranked_source_dataset(local, true, Requester.data(), best) &&
-              changed_grandmaster_dataset(local, best, worse), "overlapping candidate datasets available");
+                  changed_grandmaster_dataset(local, best, worse),
+              "overlapping candidate datasets available");
         if (compare_rank(best, worse).order > 0)
             std::swap(best, worse);
         check(best.priority1 == 127 && worse.priority1 == 127 && best.grandmaster[7] == 0x54 &&
-              worse.grandmaster[7] == 0x55, "independently known strict best/worse ordering; both better than local");
+                  worse.grandmaster[7] == 0x55,
+              "independently known strict best/worse ordering; both better than local");
         for (bool best_expires_first : {true, false})
         {
             ForeignSchedule early{SelectionMode::Ranked, lifetime, 250000};
@@ -1549,7 +1653,7 @@ namespace
             late.sent(refresh_at, refresh_at + 100);
             const int64_t checkpoint = early.cleanup_until() + timing.check_us;
             check(early.no_early_service_until() == original_early_expiry &&
-                  early.no_early_service_until() == 29500000 && late.no_early_service_until() == 41500100,
+                      early.no_early_service_until() == 29500000 && late.no_early_service_until() == 41500100,
                   "refreshing one source cannot move the other candidate's expiry");
             check(checkpoint == 31000100 && checkpoint + late.allowance_us < late.no_early_service_until(),
                   "silence is checked after definite first expiry and before even earliest second expiry");
@@ -1558,7 +1662,7 @@ namespace
             check((compare_rank(first, second).order < 0) == best_expires_first,
                   "both strict rank/expiry orders are exercised, not two copies of the same scenario");
             for (AuthenticationMode authentication : {AuthenticationMode::Disabled, AuthenticationMode::Mixed,
-                                                       AuthenticationMode::Required})
+                                                      AuthenticationMode::Required})
             {
                 config.domain = Domain;
                 config.policy.authentication = authentication;
@@ -1578,15 +1682,15 @@ namespace
                     {
                         packet.frame[15] = 0x12;
                         check(auth.append(packet.frame + 14, MaxMessageSize, length) &&
-                              auth.verify(packet.frame + 14, length) == AuthResult::Valid,
+                                  auth.verify(packet.frame + 14, length) == AuthResult::Valid,
                               "each independently ranked source is correctly signed");
                     }
                     packet.length = static_cast<uint16_t>(14 + length);
                     Message decoded{};
                     check(parse_config_message(packet, config, auth, decoded) == ParseResult::Valid &&
-                          std::memcmp(decoded.source, source.data(), 10) == 0 &&
-                          std::memcmp(decoded.grandmaster, dataset.grandmaster, 8) == 0 &&
-                          decoded.priority1 == 127 && decoded.log_interval == 3,
+                              std::memcmp(decoded.source, source.data(), 10) == 0 &&
+                              std::memcmp(decoded.grandmaster, dataset.grandmaster, 8) == 0 &&
+                              decoded.priority1 == 127 && decoded.log_interval == 3,
                           "both expiry orders retain distinct source identities and strictly better rank on wire");
                 }
             }
@@ -1616,7 +1720,7 @@ namespace
               "default standby configuration has decisive qualification and recovery windows");
         int64_t refresh = 0;
         check(interval_us(StandbyLogInterval, refresh) && refresh == 500000 &&
-              candidate_lifetime_us(config.policy, StandbyLogInterval) == 10000000,
+                  candidate_lifetime_us(config.policy, StandbyLogInterval) == 10000000,
               "half-second fresh foreign refreshes retain the ten-second timeout floor");
         config.policy.log_announce_interval = 0;
         check(standby_timing(config, timing), "two half-second refreshes fit inside minimum two-second startup listening");
@@ -1661,9 +1765,32 @@ namespace
         check(lease.pending && lease.deadline_us == schedule.cleanup_until(),
               "all prompt refreshes reserve cancellation cleanup through the final candidate expiry");
         check(classify_foreign(Result::Fail, true, false, false) == Result::Fail &&
-              classify_foreign(Result::Pass, false, false, false) == Result::CouldNotRun &&
-              classify_foreign(Result::Pass, true, false, true) == Result::CouldNotRun,
+                  classify_foreign(Result::Pass, false, false, false) == Result::CouldNotRun &&
+                  classify_foreign(Result::Pass, true, false, true) == Result::CouldNotRun,
               "standby violations fail only with healthy cleanup; unavailable recovery and cancellation never pass");
+    }
+
+    void assisted_recovery_evidence()
+    {
+        check(gnss_loss::pps_withdrawal_bound_us(3500, 180) == 183500000,
+              "PPS-only withdrawal waits through the full configured holdover after PPS-loss detection");
+        check(gnss_loss::pps_withdrawal_bound_us(3500, 0) == 3500000 &&
+                  gnss_loss::pps_withdrawal_bound_us(5000, 1) == 5000000,
+              "zero holdover and short holdover preserve the configured withdrawal bound");
+
+        Config config{};
+        config.automated_assist = true;
+        check(classify_standby_restoration(Test::StandbyRestartRecovery, config, false, false, false) == Result::CouldNotRun,
+              "no PTP after the relay power cycle leaves readiness unverified, not a standby failure");
+        check(classify_standby_restoration(Test::StandbyRestartRecovery, config, true, true, true) == Result::Fail &&
+                  classify_standby_restoration(Test::StandbyRestartRecovery, config, false, false, true) == Result::Fail &&
+                  classify_standby_restoration(Test::StandbyRestartRecovery, config, false, true, true) == Result::Pass,
+              "observed standby violations, incomplete service and healthy bounded recovery remain conclusive");
+        check(classify_standby_restoration(Test::StandbyLinkRecovery, config, false, false, false) == Result::Fail,
+              "the power-cycle exception does not change the link-recovery verdict");
+        config.automated_assist = false;
+        check(classify_standby_restoration(Test::StandbyRestartRecovery, config, false, false, false) == Result::Fail,
+              "silence after operator-confirmed restart qualification remains a failure");
     }
 
     void additional_selection_and_authentication_fixtures()
@@ -1685,20 +1812,20 @@ namespace
             const int64_t allowance = static_cast<int64_t>(config.processing_allowance_ms) * 1000;
             const int64_t invalid_offset = timing.recovery_us + timing.check_us + 2 * allowance;
             check(invalid_offset + timing.check_us < lifetime &&
-                  lifetime + allowance + timing.recovery_us < invalid_offset + lifetime,
+                      lifetime + allowance + timing.recovery_us < invalid_offset + lifetime,
                   "invalid updates occur before original expiry and their possible expiry follows the recovery deadline");
             check(policy_prerequisite(Test::AnnounceAuthenticationPolicy, config) == nullptr &&
-                  policy_prerequisite(Test::InvalidAuthenticationRefresh, config) == nullptr,
+                      policy_prerequisite(Test::InvalidAuthenticationRefresh, config) == nullptr,
                   "keyed mixed policy supports both Announce authentication phases in either selection mode");
         }
         config.policy.selection = SelectionMode::Ranked;
         config.policy.authentication = AuthenticationMode::Required;
         check(policy_prerequisite(Test::AnnounceAuthenticationPolicy, config) == nullptr &&
-              policy_prerequisite(Test::InvalidAuthenticationRefresh, config) == nullptr,
+                  policy_prerequisite(Test::InvalidAuthenticationRefresh, config) == nullptr,
               "keyed required policy supports rejection and invalid-refresh phases");
         config.key_value = nullptr;
         check(policy_prerequisite(Test::AnnounceAuthenticationPolicy, config) != nullptr &&
-              policy_prerequisite(Test::KeyRotation, config) != nullptr,
+                  policy_prerequisite(Test::KeyRotation, config) != nullptr,
               "required authentication never substitutes a missing profile key");
         config.key_value = "abcdefghijklmnopqrstuvwxyz123456";
         config.policy.selection = SelectionMode::Legacy;
@@ -1713,18 +1840,18 @@ namespace
             check(is_standby_recovery(test) && requires_operator(test) && requires_suppression_opt_in(test),
                   "all standby fault interactions require operator assistance and foreign-master authorization");
         check(involves_ntp(Test::SelectionNtpLoad) && requires_suppression_opt_in(Test::SelectionNtpLoad) &&
-              compatible_with_firmware_mode(Test::SelectionNtpLoad, FirmwareMode::Combined) &&
-              !compatible_with_firmware_mode(Test::SelectionNtpLoad, FirmwareMode::PtpOnly),
+                  compatible_with_timeserver_mode(Test::SelectionNtpLoad, FirmwareMode::Combined) &&
+                  !compatible_with_timeserver_mode(Test::SelectionNtpLoad, FirmwareMode::PtpOnly),
               "selection-aware NTP load requires combined firmware and disruptive opt-in");
         check(involves_ntp(Test::SelectionNtpHoldover) && requires_operator(Test::SelectionNtpHoldover) &&
-              requires_suppression_opt_in(Test::SelectionNtpHoldover) &&
-              compatible_with_firmware_mode(Test::SelectionNtpHoldover, FirmwareMode::Combined) &&
-              !compatible_with_firmware_mode(Test::SelectionNtpHoldover, FirmwareMode::PtpOnly),
+                  requires_suppression_opt_in(Test::SelectionNtpHoldover) &&
+                  compatible_with_timeserver_mode(Test::SelectionNtpHoldover, FirmwareMode::Combined) &&
+                  !compatible_with_timeserver_mode(Test::SelectionNtpHoldover, FirmwareMode::PtpOnly),
               "selection-aware NTP holdover requires combined firmware and all assisted safety opt-ins");
         check(involves_ntp(Test::SelectionNtpPolicyLoad) && !requires_operator(Test::SelectionNtpPolicyLoad) &&
-              requires_suppression_opt_in(Test::SelectionNtpPolicyLoad) &&
-              compatible_with_firmware_mode(Test::SelectionNtpPolicyLoad, FirmwareMode::Combined) &&
-              !compatible_with_firmware_mode(Test::SelectionNtpPolicyLoad, FirmwareMode::PtpOnly),
+                  requires_suppression_opt_in(Test::SelectionNtpPolicyLoad) &&
+                  compatible_with_timeserver_mode(Test::SelectionNtpPolicyLoad, FirmwareMode::Combined) &&
+                  !compatible_with_timeserver_mode(Test::SelectionNtpPolicyLoad, FirmwareMode::PtpOnly),
               "selection-aware NTP key-policy probes require bounded combined load and foreign-master opt-in");
         check(requires_operator(Test::StartupListening) && !requires_suppression_opt_in(Test::StartupListening),
               "instrumented startup requires operator confirmation but does not inject a foreign candidate");
@@ -1744,10 +1871,10 @@ namespace
             std::memcpy(frame, original, sizeof(original));
             size_t length = 0;
             check(make_invalid_announce_update(frame, sizeof(frame), length, 0, auth, mutation) &&
-                  length == 14 + 64 + AuthTlvSize && read16(frame + 44) == 0,
+                      length == 14 + 64 + AuthTlvSize && read16(frame + 44) == 0,
                   "same-source invalid update uses a fresh rollover sequence and exact signed length");
             check(std::memcmp(frame + 34, original + 34, 10) == 0 &&
-                  std::memcmp(frame + 67, original + 67, 8) == 0,
+                      std::memcmp(frame + 67, original + 67, 8) == 0,
                   "invalid refresh retains source and grandmaster identity");
             check(auth.verify(frame + 14, length - 14) ==
                       (mutation == AuthMutation::Icv ? AuthResult::InvalidMac : AuthResult::UnknownKey),
@@ -1777,17 +1904,17 @@ namespace
         check(classify_startup_reference(Earliest, Latest, Listening, 0, true, false) == Result::Pass,
               "continuous silence through the latest possible listening deadline passes with healthy recovery");
         check(classify_startup_reference(Earliest, Latest, Listening, Earliest, true, false) == Result::Fail &&
-              classify_startup_reference(Earliest, Latest, Listening, Earliest + Listening - 1, true, false) == Result::Fail,
+                  classify_startup_reference(Earliest, Latest, Listening, Earliest + Listening - 1, true, false) == Result::Fail,
               "service before the earliest possible listening deadline is definitely premature");
         check(classify_startup_reference(Earliest, Latest, Listening, Earliest + Listening, true, false) == Result::CouldNotRun &&
-              classify_startup_reference(Earliest, Latest, Listening, Latest + Listening - 1, true, false) == Result::CouldNotRun,
+                  classify_startup_reference(Earliest, Latest, Listening, Latest + Listening - 1, true, false) == Result::CouldNotRun,
               "service within worker-start uncertainty is inconclusive, not a false failure");
         check(classify_startup_reference(Earliest, Latest, Listening, Latest + Listening, true, false) == Result::Pass,
               "service at the latest possible deadline is not early");
         check(classify_startup_reference(Earliest, Latest, Listening, 0, false, false) == Result::CouldNotRun &&
-              classify_startup_reference(Earliest, Latest, Listening, 0, true, true) == Result::CouldNotRun &&
-              classify_startup_reference(Latest, Earliest, Listening, 0, true, false) == Result::CouldNotRun &&
-              classify_startup_reference(Earliest, Latest, Listening, Earliest - 1, true, false) == Result::CouldNotRun,
+                  classify_startup_reference(Earliest, Latest, Listening, 0, true, true) == Result::CouldNotRun &&
+                  classify_startup_reference(Latest, Earliest, Listening, 0, true, false) == Result::CouldNotRun &&
+                  classify_startup_reference(Earliest, Latest, Listening, Earliest - 1, true, false) == Result::CouldNotRun,
               "missing post-controls, interruption and invalid reference bounds never pass");
     }
 
@@ -1819,9 +1946,7 @@ namespace
                 Message candidate{};
                 check(precedence_dataset(local, field, better, candidate), "interior baseline supports all twelve directions");
                 const auto &expected = better ? winning[field] : losing[field];
-                const std::array<uint32_t, 5> actual = {{
-                    candidate.priority1, candidate.clock_class, candidate.accuracy, candidate.variance, candidate.priority2
-                }};
+                const std::array<uint32_t, 5> actual = {{candidate.priority1, candidate.clock_class, candidate.accuracy, candidate.variance, candidate.priority2}};
                 check(actual == expected, "independent numeric fixture ties earlier fields and opposes all later fields");
                 uint8_t identity[8];
                 if (field == 5)
@@ -1847,8 +1972,8 @@ namespace
                 set_foreign_dataset(frame.data() + 1, candidate, 1);
                 const uint8_t *wire = frame.data() + 15;
                 check(wire[47] == expected[0] && wire[48] == expected[1] && wire[49] == expected[2] &&
-                      read16(wire + 50) == expected[3] && wire[52] == expected[4] &&
-                      std::memcmp(wire + 53, identity, sizeof(identity)) == 0,
+                          read16(wire + 50) == expected[3] && wire[52] == expected[4] &&
+                          std::memcmp(wire + 53, identity, sizeof(identity)) == 0,
                       "all six independent ranking fixtures survive exact Announce wire serialization");
                 Message decoded{};
                 check(parse_message(wire, 64, Domain, decoded) == ParseResult::Valid,
@@ -1880,10 +2005,10 @@ namespace
             check(!precedence_dataset(minimum, field, true, candidate), "supported minimum is N/A, never underflow");
             check(!precedence_dataset(maximum, field, false, candidate), "supported maximum is N/A, never overflow");
             check(precedence_dataset(minimum, field, false, candidate) && valid_identity(candidate.grandmaster) &&
-                  std::memcmp(candidate.grandmaster, minimum.grandmaster, 8) != 0,
+                      std::memcmp(candidate.grandmaster, minimum.grandmaster, 8) != 0,
                   "losing fixture at minimum has a distinct valid grandmaster even when opposition is impossible");
             check(precedence_dataset(maximum, field, true, candidate) && valid_identity(candidate.grandmaster) &&
-                  std::memcmp(candidate.grandmaster, maximum.grandmaster, 8) != 0,
+                      std::memcmp(candidate.grandmaster, maximum.grandmaster, 8) != 0,
                   "winning fixture at maximum has a distinct valid grandmaster even when opposition is impossible");
         }
         Message candidate{};
@@ -1974,7 +2099,7 @@ namespace
               "default policy has a decisive 1.25-second qualification observation and ten-second candidate lease");
         config.policy.foreign_timeout_ms = 1000;
         check(sequence_timing(config, logarithm, check_us) && logarithm == 2 &&
-              candidate_lifetime_us(config.policy, logarithm) == 12000000,
+                  candidate_lifetime_us(config.policy, logarithm) == 12000000,
               "short ranked timeout selects a longer supported advertised interval for distinguishable expiry");
         config.policy.selection = SelectionMode::Legacy;
         check(!sequence_timing(config, logarithm, check_us),
@@ -1997,9 +2122,9 @@ namespace
             {
                 const SequenceScenario &scenario = SequenceScenarios[index];
                 check(scenario.first == expected[index][0] && scenario.probe == expected[index][1] &&
-                      scenario.qualifier == expected[index][2] && scenario.update == expected[index][3] &&
-                      scenario.legacy_update == expected[index][4] &&
-                      scenario.rejected == (index != 3),
+                          scenario.qualifier == expected[index][2] && scenario.update == expected[index][3] &&
+                          scenario.legacy_update == expected[index][4] &&
+                          scenario.rejected == (index != 3),
                       "exact duplicate, backward-zero, half-range and forward-rollover fixtures");
                 AnnounceSequence sequence{12345};
                 ForeignSchedule schedule{mode, 10000000, 250000};
@@ -2012,7 +2137,8 @@ namespace
                 check(probe_fresh == (index == 3), "only forward rollover is fresh in the second-Announce probes");
                 schedule.sent(2500000, 2500100, probe_fresh);
                 check(schedule.silence_after_us ==
-                      (mode == SelectionMode::Legacy ? 1250100 : index == 3 ? 2750100 : 0),
+                          (mode == SelectionMode::Legacy ? 1250100 : index == 3 ? 2750100
+                                                                                : 0),
                       "duplicate/backward/half-range cannot satisfy ranked two-Announce qualification");
                 if (mode == SelectionMode::Ranked && scenario.rejected)
                 {
@@ -2035,17 +2161,17 @@ namespace
                           "ranked rejected update neither extends expiry nor moves sequence reference");
                     const int64_t deadline = update_begin + schedule.lifetime_us - schedule.allowance_us;
                     check(deadline < update_begin + schedule.lifetime_us &&
-                          deadline - old_expiry > 2000000 + 500000 + schedule.allowance_us,
+                              deadline - old_expiry > 2000000 + 500000 + schedule.allowance_us,
                           "no-refresh proof has time for a fresh Announce and Delay yet precedes any wrongly refreshed expiry");
                 }
                 else
                 {
                     check(schedule.no_early_service_until() == update_begin + 10000000 &&
-                          schedule.no_early_service_until() - old_expiry > 6000000,
+                              schedule.no_early_service_until() - old_expiry > 6000000,
                           "legacy every-Announce refresh and ranked fresh successor must hold standby beyond old expiry");
                 }
                 for (AuthenticationMode authentication : {AuthenticationMode::Disabled, AuthenticationMode::Mixed,
-                                                           AuthenticationMode::Required})
+                                                          AuthenticationMode::Required})
                 {
                     Authenticator auth;
                     check(auth.initialize(1, "0123456789ABCDEFGHIJKLMNOPQRSTUV", 1), "synthetic Announce signing fixture initialized");
@@ -2069,8 +2195,8 @@ namespace
                         config.policy.spp = 1;
                         Message decoded{};
                         check(parse_config_message(packet, config, auth, decoded) == ParseResult::Valid &&
-                              decoded.type == 11 && decoded.sequence == wire_sequence && decoded.log_interval == logarithm &&
-                              std::memcmp(decoded.source, Requester.data(), 10) == 0,
+                                  decoded.type == 11 && decoded.sequence == wire_sequence && decoded.log_interval == logarithm &&
+                                  std::memcmp(decoded.source, Requester.data(), 10) == 0,
                               "every exact Announce fixture survives unsigned/mixed/required wire encoding with stable source and interval");
                     }
                 }
@@ -2118,8 +2244,8 @@ namespace
                       "independent exact minimum/negative/long and four unsupported signed-byte fixtures");
                 const bool rejected = mode == SelectionMode::Ranked && !scenario.supported;
                 const int64_t lifetime = candidate_lifetime_us(config.policy, scenario.supported ? scenario.logarithm : 4);
-                check(lifetime == (mode == SelectionMode::Legacy ? 10000000 :
-                                   scenario.supported ? ranked_lifetimes[index] : 48000000),
+                check(lifetime == (mode == SelectionMode::Legacy ? 10000000 : scenario.supported ? ranked_lifetimes[index]
+                                                                                                 : 48000000),
                       "ranked uses advertised/floor lifetime; legacy always uses ten seconds, even for unsupported bytes");
                 ForeignSchedule schedule{mode, lifetime, 250000};
                 if (rejected)
@@ -2136,7 +2262,7 @@ namespace
                     schedule.sent(12250000, 12250100);
                 }
                 check(schedule.silence_after_us != 0 &&
-                      schedule.no_early_service_until() - schedule.last_begin_us == lifetime,
+                          schedule.no_early_service_until() - schedule.last_begin_us == lifetime,
                       "qualified interval has a nonvacuous silence boundary and exact earliest expiry");
                 const int64_t original_expiry = schedule.no_early_service_until();
                 const int64_t recovery_deadline = schedule.cleanup_until() + timing.recovery_us;
@@ -2145,7 +2271,7 @@ namespace
                     const int64_t update_begin = schedule.last_end_us + lifetime * 2 / 3;
                     schedule.sent(update_begin, update_begin + 100, false);
                     check(schedule.no_early_service_until() == original_expiry &&
-                          recovery_deadline < update_begin + lifetime - schedule.allowance_us,
+                              recovery_deadline < update_begin + lifetime - schedule.allowance_us,
                           "fresh unsupported update cannot shorten/extend expiry; recovery proves no refresh before a wrongly renewed lease");
                 }
                 else if (mode == SelectionMode::Legacy || scenario.logarithm < 0)
@@ -2156,7 +2282,7 @@ namespace
                           "long ranked standby must continue beyond fixed-timeout recovery, not just eventually resume");
 
                 for (AuthenticationMode authentication : {AuthenticationMode::Disabled, AuthenticationMode::Mixed,
-                                                           AuthenticationMode::Required})
+                                                          AuthenticationMode::Required})
                 {
                     Authenticator auth;
                     check(auth.initialize(1, "0123456789ABCDEFGHIJKLMNOPQRSTUV", 1), "synthetic interval signing fixture initialized");
@@ -2172,7 +2298,7 @@ namespace
                     {
                         packet.frame[15] = 0x12;
                         check(auth.append(packet.frame + 14, MaxMessageSize, length) &&
-                              auth.verify(packet.frame + 14, length) == AuthResult::Valid,
+                                  auth.verify(packet.frame + 14, length) == AuthResult::Valid,
                               "unsupported interval remains a correctly signed PTP message, not an authentication rejection");
                     }
                     packet.length = static_cast<uint16_t>(14 + length);
@@ -2180,8 +2306,8 @@ namespace
                     config.policy.spp = 1;
                     Message decoded{};
                     check(parse_config_message(packet, config, auth, decoded) == ParseResult::Valid &&
-                          decoded.log_interval == logarithms[index] && decoded.sequence == 104 &&
-                          std::memcmp(decoded.source, Requester.data(), 10) == 0,
+                              decoded.log_interval == logarithms[index] && decoded.sequence == 104 &&
+                              std::memcmp(decoded.source, Requester.data(), 10) == 0,
                           "every interval fixture reaches selection after unsigned/mixed/required parsing");
                 }
             }
@@ -2197,21 +2323,31 @@ namespace
 
     void policy_classification_and_ordering()
     {
-        check(compatible_with_firmware_mode(Test::Announce, FirmwareMode::Unknown) &&
-                  compatible_with_firmware_mode(Test::Announce, FirmwareMode::PtpOnly) &&
-                  compatible_with_firmware_mode(Test::Announce, FirmwareMode::Combined) &&
-                  !compatible_with_firmware_mode(Test::Announce, FirmwareMode::NtpOnly),
+        check(compatible_with_timeserver_mode(Test::Announce, FirmwareMode::Unknown) &&
+                  compatible_with_timeserver_mode(Test::Announce, FirmwareMode::PtpOnly) &&
+                  compatible_with_timeserver_mode(Test::Announce, FirmwareMode::Combined) &&
+                  !compatible_with_timeserver_mode(Test::Announce, FirmwareMode::NtpOnly),
               "ordinary PTP tests are unavailable only to NTP-only firmware");
-        check(compatible_with_firmware_mode(Test::PtpOnly, FirmwareMode::PtpOnly) &&
-                  !compatible_with_firmware_mode(Test::PtpOnly, FirmwareMode::Unknown) &&
-                  !compatible_with_firmware_mode(Test::PtpOnly, FirmwareMode::NtpOnly) &&
-                  !compatible_with_firmware_mode(Test::PtpOnly, FirmwareMode::Combined),
+        check(compatible_with_timeserver_mode(Test::PtpOnly, FirmwareMode::PtpOnly) &&
+                  !compatible_with_timeserver_mode(Test::PtpOnly, FirmwareMode::Unknown) &&
+                  !compatible_with_timeserver_mode(Test::PtpOnly, FirmwareMode::NtpOnly) &&
+                  !compatible_with_timeserver_mode(Test::PtpOnly, FirmwareMode::Combined),
               "PTP-only test is available only to PTP-only firmware");
-        check(compatible_with_firmware_mode(Test::CombinedLoad, FirmwareMode::Combined) &&
-                  !compatible_with_firmware_mode(Test::CombinedLoad, FirmwareMode::Unknown) &&
-                  !compatible_with_firmware_mode(Test::CombinedLoad, FirmwareMode::NtpOnly) &&
-                  !compatible_with_firmware_mode(Test::CombinedLoad, FirmwareMode::PtpOnly),
+        check(compatible_with_timeserver_mode(Test::CombinedLoad, FirmwareMode::Combined) &&
+                  !compatible_with_timeserver_mode(Test::CombinedLoad, FirmwareMode::Unknown) &&
+                  !compatible_with_timeserver_mode(Test::CombinedLoad, FirmwareMode::NtpOnly) &&
+                  !compatible_with_timeserver_mode(Test::CombinedLoad, FirmwareMode::PtpOnly),
               "NTP-dependent PTP scenario is available only to combined firmware");
+        for (Test test : {Test::Ipv4NtpTimeConsistency, Test::Ipv6NtpTimeConsistency})
+            check(compares_ntp_time(test) && !involves_ntp(test) && requires_ntp_service(test) &&
+                      !requires_operator(test) && !requires_suppression_opt_in(test) &&
+                      compatible_with_timeserver_mode(test, FirmwareMode::Combined) &&
+                      compatible_with_timeserver_mode(test, FirmwareMode::NtpPtpL2PtpL3) &&
+                      !compatible_with_timeserver_mode(test, FirmwareMode::Unknown) &&
+                      !compatible_with_timeserver_mode(test, FirmwareMode::PtpOnly) &&
+                      !compatible_with_timeserver_mode(test, FirmwareMode::NtpPtpL3) &&
+                      !compatible_with_timeserver_mode(test, FirmwareMode::PtpL2PtpL3),
+                  "PTP L2 / NTP time comparison requires firmware with both NTP and PTP L2, without combined-load gating");
         Config target{};
         std::copy(Master.begin(), Master.begin() + 6, target.target_mac);
         target.domain = Domain;
@@ -2257,20 +2393,52 @@ namespace
         std::array<bool, static_cast<size_t>(Test::Count)> seen{};
         const std::array<Test, static_cast<size_t>(Test::Count)> expected_order = {{
             Test::CombinedLoad,
-            Test::Announce, Test::SyncFollowUp, Test::DelayExchange, Test::TimeProperties,
-            Test::Measurement, Test::Sustained, Test::NegativeDelay, Test::ForeignAnnounce, Test::PtpOnly,
-            Test::RankingPrecedence, Test::SourceIsolation, Test::SequencePolicy, Test::DatasetChanges,
-            Test::MultipleMasters, Test::IntervalExpiry,
-            Test::SignedMessages, Test::SignedExchange, Test::InvalidAuthentication,
-            Test::AuthenticationPolicy, Test::AuthenticationBeforeSelection,
-            Test::OptionalUnsignedService, Test::OptionalSignedRejection,
-            Test::AnnounceAuthenticationPolicy, Test::InvalidAuthenticationRefresh, Test::ForeignCapacity,
-            Test::SelectionNtpLoad, Test::SelectionNtpPolicyLoad,
-            Test::GnssRecovery, Test::PpsRecovery, Test::LinkRecovery, Test::RestartRecovery,
+            Test::Announce,
+            Test::SyncFollowUp,
+            Test::DelayExchange,
+            Test::TimeProperties,
+            Test::Measurement,
+            Test::Sustained,
+            Test::NegativeDelay,
+            Test::ForeignAnnounce,
+            Test::PtpOnly,
+            Test::RankingPrecedence,
+            Test::SourceIsolation,
+            Test::SequencePolicy,
+            Test::DatasetChanges,
+            Test::MultipleMasters,
+            Test::IntervalExpiry,
+            Test::SignedMessages,
+            Test::SignedExchange,
+            Test::InvalidAuthentication,
+            Test::AuthenticationPolicy,
+            Test::AuthenticationBeforeSelection,
+            Test::OptionalUnsignedService,
+            Test::OptionalSignedRejection,
+            Test::AnnounceAuthenticationPolicy,
+            Test::InvalidAuthenticationRefresh,
+            Test::ForeignCapacity,
+            Test::SelectionNtpLoad,
+            Test::SelectionNtpPolicyLoad,
+            Test::HardwareTimestamps,
+            Test::DomainIsolation,
+            Test::MessageIntervals,
+            Test::UnsupportedMessages,
+            Test::Ipv4NtpTimeConsistency,
+            Test::Ipv6NtpTimeConsistency,
+            Test::GnssRecovery,
+            Test::PpsRecovery,
+            Test::LinkRecovery,
+            Test::RestartRecovery,
             Test::StandbyRecovery,
-            Test::StandbyPpsRecovery, Test::StandbyLinkRecovery, Test::StandbyRestartRecovery,
-            Test::KeyRotation, Test::StartupListening, Test::StandbyExpiryUnqualified,
+            Test::StandbyPpsRecovery,
+            Test::StandbyLinkRecovery,
+            Test::StandbyRestartRecovery,
+            Test::KeyRotation,
+            Test::StartupListening,
+            Test::StandbyExpiryUnqualified,
             Test::SelectionNtpHoldover,
+            Test::ExtendedGnssLoss,
         }};
         bool assisted = false;
         size_t combined_position = seen.size();
@@ -2287,7 +2455,7 @@ namespace
             check(!assisted || requires_operator(test),
                   "all unattended PTP tests precede every assisted PTP test");
             assisted |= requires_operator(test);
-            const unsigned group = (requires_operator(test) ? 2U : 0U) + (involves_ntp(test) ? 0U : 1U);
+            const unsigned group = (requires_operator(test) ? 2U : 0U) + (requires_ntp_service(test) ? 0U : 1U);
             if (position < 23)
             {
                 check(group >= previous_group, "original unattended NTP/PTP subgroup ordering remains stable");
@@ -2301,8 +2469,10 @@ namespace
                 else
                     check(!assisted, "original unattended scenarios retain their positions before assisted scenarios");
             }
-            if (test == Test::CombinedLoad) combined_position = position;
-            if (test == Test::GnssRecovery) gnss_position = position;
+            if (test == Test::CombinedLoad)
+                combined_position = position;
+            if (test == Test::GnssRecovery)
+                gnss_position = position;
             if (test == Test::StandbyRecovery)
                 check(pending_reason(test) == nullptr && requires_operator(test) && requires_suppression_opt_in(test),
                       "standby recovery is implemented and requires both operator assistance and foreign-master opt-in");
@@ -2323,22 +2493,23 @@ namespace
                 check(pending_reason(test) == nullptr, "implemented authentication scenarios no longer pending");
         }
         check(combined_position + 21 == 21, "unattended combined load is display test 21 after twenty NTP/IP tests");
-        check(gnss_position + 21 == 49, "all assisted PTP tests follow unattended PTP tests");
-        check(group_counts == std::array<size_t, 4>{{3, 25, 1, 11}},
+        check(gnss_position + 21 == 55, "all assisted PTP tests follow unattended PTP tests");
+        check(group_counts == std::array<size_t, 4>{{5, 29, 1, 12}},
               "appended scenarios preserve their unattended, combined and assisted classifications");
-        check(seen.size() + 20 == 60, "catalog contains 48 original and twelve appended display tests");
+        check(seen.size() + 20 == 67, "L2 catalog includes appended protocol and PTP/NTP time-comparison scenarios");
         check(static_cast<Test>(ordered_test_index(21)) == Test::OptionalUnsignedService &&
-              static_cast<Test>(ordered_test_index(22)) == Test::OptionalSignedRejection &&
-              !requires_operator(Test::OptionalUnsignedService) && !requires_operator(Test::OptionalSignedRejection) &&
-              requires_suppression_opt_in(Test::OptionalSignedRejection),
+                  static_cast<Test>(ordered_test_index(22)) == Test::OptionalSignedRejection &&
+                  !requires_operator(Test::OptionalUnsignedService) && !requires_operator(Test::OptionalSignedRejection) &&
+                  requires_suppression_opt_in(Test::OptionalSignedRejection),
               "new unattended rows 42/43 are immediately before the first assisted PTP test");
         check(static_cast<Test>(ordered_test_index(27)) == Test::SelectionNtpPolicyLoad &&
-              static_cast<Test>(ordered_test_index(28)) == Test::GnssRecovery &&
-              static_cast<Test>(ordered_test_index(32)) == Test::StandbyRecovery &&
-              static_cast<Test>(ordered_test_index(seen.size() - 1)) == Test::SelectionNtpHoldover,
+                  static_cast<Test>(ordered_test_index(28)) == Test::HardwareTimestamps &&
+                  static_cast<Test>(ordered_test_index(34)) == Test::GnssRecovery &&
+                  static_cast<Test>(ordered_test_index(38)) == Test::StandbyRecovery &&
+                  static_cast<Test>(ordered_test_index(seen.size() - 1)) == Test::ExtendedGnssLoss,
               "unattended appended tests precede original assisted tests without changing stable engine IDs");
         check(requires_operator(Test::StandbyRecovery) && !involves_ntp(Test::StandbyRecovery) &&
-                  compatible_with_firmware_mode(Test::StandbyRecovery, FirmwareMode::PtpOnly),
+                  compatible_with_timeserver_mode(Test::StandbyRecovery, FirmwareMode::PtpOnly),
               "standby fault/restoration remains assisted and does not require NTP");
         check(ordered_test_index(seen.size()) == seen.size(), "invalid order position returns explicit sentinel");
     }
@@ -2385,9 +2556,10 @@ namespace
             packet.length = static_cast<uint16_t>(std::max<size_t>(60, 14 + body));
             Message message{};
             check(parse_config_message(packet, config, missing, message) == ParseResult::Valid &&
-                  !message.authenticated && message.minor_version == 0,
+                      !message.authenticated && message.minor_version == 0,
                   "all optional keyless outgoing types parse as unsigned v2.0 without a key");
-            message.log_interval = type == 11 ? 1 : type == 9 ? 127 : 0;
+            message.log_interval = type == 11 ? 1 : type == 9 ? 127
+                                                              : 0;
             check(wire_policy_error(config, message) == nullptr, "mixed source policy permits effective unsigned service");
             check(restricted_output(packet, message), "base lengths, legacy controls and unsigned restricted wire format");
             if (type == 11)
@@ -2396,7 +2568,8 @@ namespace
             Message announce = message;
             announce.type = 11;
             check(mode.observe(announce) == nullptr && mode.learned && !mode.authenticated &&
-                  mode.observe(message) == nullptr, "Announce latches unsigned mode for all service types");
+                      mode.observe(message) == nullptr,
+                  "Announce latches unsigned mode for all service types");
             config.policy.authentication = AuthenticationMode::Required;
             check(parse_config_message(packet, config, missing, message) == ParseResult::AuthenticationInvalid,
                   "required authentication never permits keyless unsigned output");
@@ -2411,7 +2584,8 @@ namespace
                   "valid signed server remains unverifiable without a tester key, never reclassified unsigned");
             check(parse_config_message(packet, config, signer, message) == ParseResult::Valid && message.authenticated,
                   "optional valid matching keys preserve signed service");
-            message.log_interval = type == 11 ? 1 : type == 9 ? 127 : 0;
+            message.log_interval = type == 11 ? 1 : type == 9 ? 127
+                                                              : 0;
             check(wire_policy_error(config, message) == nullptr && mode.observe(message) != nullptr,
                   "individually valid signed packet still cannot join an unsigned broadcast stream");
             config.policy.authentication = AuthenticationMode::Disabled;
@@ -2438,12 +2612,13 @@ namespace
         for (Test test : {Test::SignedMessages, Test::SignedExchange, Test::InvalidAuthentication,
                           Test::AuthenticationPolicy, Test::AuthenticationBeforeSelection})
             check(service_prerequisite(test, unsigned_master) != nullptr &&
-                  service_prerequisite(test, signed_master) == nullptr,
+                      service_prerequisite(test, signed_master) == nullptr,
                   "existing signed tests are explicitly inapplicable, never false passes for keyless service");
         for (Test test : {Test::OptionalUnsignedService, Test::OptionalSignedRejection})
         {
             check(service_prerequisite(test, unsigned_master) == nullptr &&
-                  service_prerequisite(test, signed_master) != nullptr, "new rows only run against effective unsigned service");
+                      service_prerequisite(test, signed_master) != nullptr,
+                  "new rows only run against effective unsigned service");
             for (AuthenticationMode policy : {AuthenticationMode::Disabled, AuthenticationMode::Required, AuthenticationMode::Unknown})
             {
                 config.policy.authentication = policy;
@@ -2477,11 +2652,12 @@ namespace
                 check(sign_rejection_probe(packet.frame + 14, MaxMessageSize, length, signer, mutation),
                       "production rejection probe builder produces bounded signed-looking input");
                 check(packet.frame[15] == 0x12 && packet.frame[46] == 0 &&
-                      read16(packet.frame + 44) == 65535 &&
-                      std::equal(Requester.begin(), Requester.end(), packet.frame + 34),
+                          read16(packet.frame + 44) == 65535 &&
+                          std::equal(Requester.begin(), Requester.end(), packet.frame + 34),
                       "probe has exact v2.1 header, source, control and sequence, never a framing-only rejection");
-                check(length == body + (mutation == AuthMutation::Duplicate ? 52 :
-                                        mutation == AuthMutation::Truncated ? 24 : 26), "exact signed/mutated probe lengths");
+                check(length == body + (mutation == AuthMutation::Duplicate ? 52 : mutation == AuthMutation::Truncated ? 24
+                                                                                                                       : 26),
+                      "exact signed/mutated probe lengths");
                 if (mutation == AuthMutation::Count)
                     check(signer.verify(packet.frame + 14, length) == AuthResult::Valid,
                           "unmutated signed fixture is a real valid HMAC, not merely a fake TLV");
@@ -2495,7 +2671,8 @@ namespace
                 config.policy = policy_fixture();
                 config.policy.authentication = AuthenticationMode::Mixed;
                 check(parse_config_message(packet, config, missing, parsed) != ParseResult::Valid &&
-                      !parsed.authenticated, "no signed-looking input becomes an accepted unsigned packet without crypto");
+                          !parsed.authenticated,
+                      "no signed-looking input becomes an accepted unsigned packet without crypto");
             }
         uint8_t message[44 + AuthTlvSize] = {};
         size_t length = 44;
@@ -2508,8 +2685,7 @@ namespace
         constexpr char Key[] = "0123456789ABCDEFGHIJKLMNOPQRSTUV";
         constexpr uint8_t ExpectedIcv[] = {
             0xf9, 0xb7, 0x40, 0xac, 0x78, 0x3d, 0xd5, 0x40,
-            0x19, 0x09, 0x3b, 0xbb, 0xe1, 0x37, 0x06, 0xe2
-        };
+            0x19, 0x09, 0x3b, 0xbb, 0xe1, 0x37, 0x06, 0xe2};
         Authenticator auth;
         check(auth.initialize(0x1234, Key, 7), "PTP key initialized independently");
         for (uint8_t type : {uint8_t{0}, uint8_t{1}, uint8_t{8}, uint8_t{9}, uint8_t{11}})
@@ -2521,11 +2697,13 @@ namespace
             check(auth.append(bytes.data(), bytes.size(), length), "all server message types signed");
             check(length == body + 26 && read16(bytes.data() + 2) == length, "exact signed messageLength");
             check(bytes[body] == 0x80 && bytes[body + 1] == 9 && bytes[body + 3] == 22 &&
-                  bytes[body + 4] == 7 && bytes[body + 5] == 0, "exact immediate authentication TLV");
+                      bytes[body + 4] == 7 && bytes[body + 5] == 0,
+                  "exact immediate authentication TLV");
             check(auth.verify(bytes.data(), length) == AuthResult::Valid, "signed wire image verified");
             Message message{};
             check(parse_message(bytes.data(), length, Domain, message, &auth) == ParseResult::Valid &&
-                  message.authenticated, "parser admits independently verified signed message");
+                      message.authenticated,
+                  "parser admits independently verified signed message");
             if (type == 1)
                 check(std::equal(std::begin(ExpectedIcv), std::end(ExpectedIcv), bytes.begin() + static_cast<ptrdiff_t>(body + 10)),
                       "matches independent .NET HMAC-SHA256-128 golden ICV, not just a round trip");
@@ -2581,6 +2759,22 @@ namespace
         check(!missing.initialize(0, Key, 7), "zero key ID rejected");
         check(!missing.initialize(1, "short", 7), "short key rejected");
         check(!missing.initialize(1, "0123456789ABCDEFGHIJKLMNOPQRSTU!", 7), "non-alphanumeric key rejected");
+        for (const auto [type, size] : {std::pair<uint8_t, size_t>{2, 44}, {12, 44}, {13, 54}})
+        {
+            auto bytes = golden(1);
+            bytes.resize(size);
+            bytes[0] = type;
+            bytes[2] = 0;
+            bytes[3] = static_cast<uint8_t>(size);
+            check(auth.verify(bytes.data(), size) == AuthResult::Unsigned, "unsigned unsupported-message probe classified");
+            bytes.resize(MaxMessageSize);
+            size_t length = size;
+            check(auth.append(bytes.data(), bytes.size(), length) && length == size + AuthTlvSize,
+                  "unsupported-message isolation probe can be signed");
+            check(auth.verify(bytes.data(), length) == AuthResult::Valid, "signed unsupported-message probe self-verifies");
+            bytes[size - 1] ^= 1;
+            check(auth.verify(bytes.data(), length) == AuthResult::InvalidMac, "signed unsupported-message body is covered");
+        }
         auto bytes = golden(1);
         size_t length = bytes.size();
         bytes.resize(length + AuthTlvSize - 1);
@@ -2656,98 +2850,355 @@ namespace
 
     void ntp_load_response_validation()
     {
-            std::array<uint8_t, 72> packet{};
-            packet[0] = static_cast<uint8_t>((4U << 3) | 4U);
-            packet[1] = 1;
-            const uint64_t request = 0x123456789abcdef0ULL;
-            const auto write_timestamp = [&](size_t offset, uint64_t value)
-            {
-                for (size_t index = 0; index < 8; ++index)
-                    packet[offset + 7 - index] = static_cast<uint8_t>(value >> (index * 8));
-            };
-            write_timestamp(24, request);
-            write_timestamp(32, 1);
-            write_timestamp(40, 2);
-            check(ntp_load::valid_response(packet.data(), 48, 4, request, false),
-                  "unsigned load accepts a structurally valid matching NTPv4 response");
-            check(ntp_load::valid_response(packet.data(), 72, 4, request, true),
-                  "authenticated load accepts the exact signed response length before MAC verification");
-            check(!ntp_load::valid_response(nullptr, 72, 4, request, true) &&
+        std::array<uint8_t, 72> packet{};
+        packet[0] = static_cast<uint8_t>((4U << 3) | 4U);
+        packet[1] = 1;
+        const uint64_t request = 0x123456789abcdef0ULL;
+        const auto write_timestamp = [&](size_t offset, uint64_t value)
+        {
+            for (size_t index = 0; index < 8; ++index)
+                packet[offset + 7 - index] = static_cast<uint8_t>(value >> (index * 8));
+        };
+        write_timestamp(24, request);
+        write_timestamp(32, 1);
+        write_timestamp(40, 2);
+        check(ntp_load::valid_response(packet.data(), 48, 4, request, false),
+              "unsigned load accepts a structurally valid matching NTPv4 response");
+        check(ntp_load::valid_response(packet.data(), 72, 4, request, true),
+              "authenticated load accepts the exact signed response length before MAC verification");
+        check(!ntp_load::valid_response(nullptr, 72, 4, request, true) &&
                   !ntp_load::valid_response(packet.data(), 47, 4, request, false) &&
                   !ntp_load::valid_response(packet.data(), 48, 4, request, true) &&
                   !ntp_load::valid_response(packet.data(), 71, 4, request, true),
-                  "missing, truncated and unsigned responses cannot satisfy signed load");
-            check(!ntp_load::valid_response(packet.data(), 72, 3, request, true) &&
+              "missing, truncated and unsigned responses cannot satisfy signed load");
+        check(!ntp_load::valid_response(packet.data(), 72, 3, request, true) &&
                   !ntp_load::valid_response(packet.data(), 72, 4, request + 1, true),
-                  "wrong NTP version and mismatched originate timestamps are rejected");
-            for (uint8_t invalid : {uint8_t{0}, uint8_t{16}})
-            {
-                packet[1] = invalid;
-                check(!ntp_load::valid_response(packet.data(), 72, 4, request, true),
-                      "invalid or kiss-of-death stratum is not a successful load response");
-            }
-            packet[1] = 1;
-            packet[0] |= 0xc0;
+              "wrong NTP version and mismatched originate timestamps are rejected");
+        for (uint8_t invalid : {uint8_t{0}, uint8_t{16}})
+        {
+            packet[1] = invalid;
             check(!ntp_load::valid_response(packet.data(), 72, 4, request, true),
-                  "unsynchronized NTP server cannot pass load");
-            packet[0] = static_cast<uint8_t>((4U << 3) | 3U);
-            check(!ntp_load::valid_response(packet.data(), 72, 4, request, true),
-                  "client-mode packet cannot pass as a server reply");
-            packet[0] = static_cast<uint8_t>((4U << 3) | 4U);
-            write_timestamp(32, 0);
-            check(!ntp_load::valid_response(packet.data(), 72, 4, request, true),
-                  "missing receive timestamp is invalid");
-            write_timestamp(32, 1);
-            write_timestamp(40, 0);
-            check(!ntp_load::valid_response(packet.data(), 72, 4, request, true),
-                  "missing transmit timestamp is invalid");
-            write_timestamp(40, 2);
-            using ntp_load::AuthRejectionResponse;
-            check(ntp_load::classify_auth_rejection(packet.data(), 48, 4, request) == AuthRejectionResponse::Accepted,
-                  "a usable matching response to a negative probe is classified as acceptance");
-            check(ntp_load::classify_auth_rejection(packet.data(), 52, 4, request) == AuthRejectionResponse::Rejected,
-                  "a matching zero-key rejection trailer is recognized");
-            packet[1] = 0;
-            for (const char *code : {"AUTH", "CRYP", "NKEY", "DENY", "RSTR"})
-            {
-                std::memcpy(packet.data() + 12, code, 4);
-                check(ntp_load::classify_auth_rejection(packet.data(), 48, 4, request) == AuthRejectionResponse::Rejected,
-                      "a matching authentication-related kiss-of-death is recognized");
-            }
-            std::memcpy(packet.data() + 12, "RATE", 4);
-            check(ntp_load::classify_auth_rejection(packet.data(), 48, 4, request) == AuthRejectionResponse::Invalid &&
+                  "invalid or kiss-of-death stratum is not a successful load response");
+        }
+        packet[1] = 1;
+        packet[0] |= 0xc0;
+        check(!ntp_load::valid_response(packet.data(), 72, 4, request, true),
+              "unsynchronized NTP server cannot pass load");
+        packet[0] = static_cast<uint8_t>((4U << 3) | 3U);
+        check(!ntp_load::valid_response(packet.data(), 72, 4, request, true),
+              "client-mode packet cannot pass as a server reply");
+        packet[0] = static_cast<uint8_t>((4U << 3) | 4U);
+        write_timestamp(32, 0);
+        check(!ntp_load::valid_response(packet.data(), 72, 4, request, true),
+              "missing receive timestamp is invalid");
+        write_timestamp(32, 1);
+        write_timestamp(40, 0);
+        check(!ntp_load::valid_response(packet.data(), 72, 4, request, true),
+              "missing transmit timestamp is invalid");
+        write_timestamp(40, 2);
+        using ntp_load::AuthRejectionResponse;
+        check(ntp_load::classify_auth_rejection(packet.data(), 48, 4, request) == AuthRejectionResponse::Accepted,
+              "a usable matching response to a negative probe is classified as acceptance");
+        check(ntp_load::classify_auth_rejection(packet.data(), 52, 4, request) == AuthRejectionResponse::Rejected,
+              "a matching zero-key rejection trailer is recognized");
+        packet[1] = 0;
+        for (const char *code : {"AUTH", "CRYP", "NKEY", "DENY", "RSTR"})
+        {
+            std::memcpy(packet.data() + 12, code, 4);
+            check(ntp_load::classify_auth_rejection(packet.data(), 48, 4, request) == AuthRejectionResponse::Rejected,
+                  "a matching authentication-related kiss-of-death is recognized");
+        }
+        std::memcpy(packet.data() + 12, "RATE", 4);
+        check(ntp_load::classify_auth_rejection(packet.data(), 48, 4, request) == AuthRejectionResponse::Invalid &&
                   ntp_load::classify_auth_rejection(packet.data(), 48, 3, request) == AuthRejectionResponse::Invalid &&
                   ntp_load::classify_auth_rejection(packet.data(), 48, 4, request + 1) == AuthRejectionResponse::Invalid &&
                   ntp_load::classify_auth_rejection(nullptr, 48, 4, request) == AuthRejectionResponse::Invalid,
-                  "unrelated KoDs, wrong versions, unrelated requests and missing packets are inconclusive");
-            ntp_load::PolicyProbeEvidence evidence{};
-            evidence.start_us = 1000;
-            evidence.end_us = 2000;
-            for (size_t slot = 0; slot < 2; ++slot)
-            {
-                evidence.before[slot] = evidence.after[slot] = true;
-                evidence.invalid_mac[slot] = ntp_load::ProbeResult::Pass;
-                evidence.unsigned_required[slot] = ntp_load::ProbeResult::Pass;
-            }
-            using ntp_load::ProbeResult;
-            check(ntp_load::classify_policy_probes(evidence, true, 1000, 2000, true) == ProbeResult::Pass,
-                  "both families pass only when all required-policy probes and controls fit inside the load window");
-            evidence.unsigned_required[1] = ProbeResult::Unavailable;
-            check(ntp_load::classify_policy_probes(evidence, true, 900, 2100, true) == ProbeResult::Unavailable &&
+              "unrelated KoDs, wrong versions, unrelated requests and missing packets are inconclusive");
+        ntp_load::PolicyProbeEvidence evidence{};
+        evidence.start_us = 1000;
+        evidence.end_us = 2000;
+        for (size_t slot = 0; slot < 2; ++slot)
+        {
+            evidence.before[slot] = evidence.after[slot] = true;
+            evidence.invalid_mac[slot] = ntp_load::ProbeResult::Pass;
+            evidence.unsigned_required[slot] = ntp_load::ProbeResult::Pass;
+        }
+        using ntp_load::ProbeResult;
+        check(ntp_load::classify_policy_probes(evidence, true, 1000, 2000, true) == ProbeResult::Pass,
+              "both families pass only when all required-policy probes and controls fit inside the load window");
+        evidence.unsigned_required[1] = ProbeResult::Unavailable;
+        check(ntp_load::classify_policy_probes(evidence, true, 900, 2100, true) == ProbeResult::Unavailable &&
                   ntp_load::classify_policy_probes(evidence, false, 900, 2100, true) == ProbeResult::Pass,
-                  "missing required unsigned rejection is inconclusive but is not applicable to mixed policy");
-            evidence.invalid_mac[0] = ProbeResult::Fail;
-            check(ntp_load::classify_policy_probes(evidence, false, 900, 2100, true) == ProbeResult::Fail,
-                  "a completed negative probe that receives service fails");
-            evidence.after[0] = false;
-            check(ntp_load::classify_policy_probes(evidence, false, 900, 2100, true) == ProbeResult::Unavailable,
-                  "an absent signed post-control overrides a negative-probe failure");
-            evidence.after[0] = true;
-            evidence.invalid_mac[0] = ProbeResult::Pass;
-            check(ntp_load::classify_policy_probes(evidence, false, 1001, 2100, true) == ProbeResult::Unavailable &&
+              "missing required unsigned rejection is inconclusive but is not applicable to mixed policy");
+        evidence.invalid_mac[0] = ProbeResult::Fail;
+        check(ntp_load::classify_policy_probes(evidence, false, 900, 2100, true) == ProbeResult::Fail,
+              "a completed negative probe that receives service fails");
+        evidence.after[0] = false;
+        check(ntp_load::classify_policy_probes(evidence, false, 900, 2100, true) == ProbeResult::Unavailable,
+              "an absent signed post-control overrides a negative-probe failure");
+        evidence.after[0] = true;
+        evidence.invalid_mac[0] = ProbeResult::Pass;
+        check(ntp_load::classify_policy_probes(evidence, false, 1001, 2100, true) == ProbeResult::Unavailable &&
                   ntp_load::classify_policy_probes(evidence, false, 900, 1999, true) == ProbeResult::Unavailable &&
                   ntp_load::classify_policy_probes(evidence, false, 900, 2100, false) == ProbeResult::Unavailable,
-                  "outside-window probes or a tester link change are inconclusive");
+              "outside-window probes or a tester link change are inconclusive");
+    }
+
+    void udp_hardware_frames_and_classification()
+    {
+        const uint8_t mac[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x55};
+        const uint8_t source4[4] = {192, 168, 1, 20};
+        const uint8_t source6[16] = {0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0x02, 0x11, 0x22, 0xff, 0xfe, 0x33, 0x44, 0x55};
+        const uint8_t identity[10] = {0x02, 0x11, 0x22, 0xff, 0xfe, 0x33, 0x44, 0x55, 0x00, 0x01};
+        uint8_t payload[44];
+        const size_t payload_length = make_udp_delay_request(payload, mac, identity, 0, 0, 77);
+        check(payload_length == 44, "UDP Delay_Req payload is the 44-byte E2E request");
+        for (const bool ipv6 : {false, true})
+        {
+            uint8_t frame[128];
+            const uint8_t *source_ip = ipv6 ? source6 : source4;
+            const size_t length = make_raw_udp_event_frame(frame, sizeof(frame), ipv6, mac, source_ip, payload,
+                                                           payload_length, 0x1234);
+            const size_t ip_header = ipv6 ? 40 : 20;
+            check(length == 14 + ip_header + 8 + payload_length, "raw UDP event frame has the exact Ethernet/IP/UDP length");
+            const uint8_t *ip = frame + 14;
+            const uint8_t *udp = ip + ip_header;
+            check(frame[0] == (ipv6 ? 0x33 : 0x01) && frame[5] == 0x81 && std::memcmp(frame + 6, mac, 6) == 0 &&
+                      read16(frame + 12) == (ipv6 ? 0x86dd : 0x0800),
+                  "raw frame uses the PTP multicast MAC, tester MAC and IP EtherType");
+            check(read16(udp) == 319 && read16(udp + 2) == 319 && read16(udp + 4) == 8 + payload_length &&
+                      std::memcmp(udp + 8, payload, payload_length) == 0,
+                  "raw frame carries the payload on event port 319");
+            uint32_t pseudo = 17 + static_cast<uint32_t>(8 + payload_length);
+            if (ipv6)
+            {
+                check(ip[0] == 0x60 && ip[6] == 17 && ip[7] == 1 && std::memcmp(ip + 24, UdpIpv6GroupBytes, 16) == 0,
+                      "IPv6 header uses UDP, hop limit 1 and ff02::181");
+                pseudo = checksum_add(pseudo, ip + 8, 32);
+            }
+            else
+            {
+                check(ip[0] == 0x45 && ip[8] == 1 && ip[9] == 17 && read16(ip + 4) == 0x1234 &&
+                          std::memcmp(ip + 16, UdpIpv4GroupBytes, 4) == 0 && checksum_finish(checksum_add(0, ip, 20)) == 0,
+                      "IPv4 header uses UDP, TTL 1, 224.0.1.129 and a valid header checksum");
+                pseudo = checksum_add(pseudo, ip + 12, 8);
+            }
+            check(read16(udp + 6) != 0 && checksum_finish(checksum_add(pseudo, udp, 8 + payload_length)) == 0,
+                  "raw frame UDP checksum verifies");
+            check(udp_header_valid(frame, length, ipv6, 1), "DUT-profile event header accepted");
+            for (size_t field : {size_t(0), size_t(14 + 1), size_t(14 + (ipv6 ? 7 : 8)),
+                                 size_t(14 + ip_header), size_t(14 + ip_header + 6), length - 1})
+            {
+                frame[field] ^= 1;
+                check(!udp_header_valid(frame, length, ipv6, 1), "MAC/DSCP/TTL/port/checksum/payload corruption rejected");
+                frame[field] ^= 1;
+            }
+            check(!udp_header_valid(frame, length, ipv6, 11), "general message on event port rejected");
+
+            bool located_ipv6 = !ipv6;
+            size_t offset = 0, located_length = 0;
+            uint16_t port = 0;
+            check(locate_udp_ptp(frame, length, source4, source6, located_ipv6, offset, located_length, port) &&
+                      located_ipv6 == ipv6 && offset == 14 + ip_header + 8 && located_length == payload_length && port == 319,
+                  "the snoop parser locates the PTP payload in a selected-source UDP frame");
+            check(!locate_udp_ptp(frame, length, ipv6 ? source4 : nullptr, ipv6 ? nullptr : source6, located_ipv6, offset,
+                                  located_length, port),
+                  "a frame is ignored when its family is not being captured");
+            uint8_t other[16];
+            std::memcpy(other, source_ip, ipv6 ? 16 : 4);
+            other[ipv6 ? 15 : 3] ^= 1;
+            check(!locate_udp_ptp(frame, length, ipv6 ? nullptr : other, ipv6 ? other : nullptr, located_ipv6, offset,
+                                  located_length, port),
+                  "frames from another source address are ignored");
+            uint8_t mutated[128];
+            std::memcpy(mutated, frame, length);
+            write16(mutated + 14 + ip_header + 2, 5353);
+            check(!locate_udp_ptp(mutated, length, source4, source6, located_ipv6, offset, located_length, port),
+                  "non-PTP destination ports are ignored");
+            if (!ipv6)
+            {
+                std::memcpy(mutated, frame, length);
+                write16(mutated + 14 + 6, 0x2000);
+                check(!locate_udp_ptp(mutated, length, source4, source6, located_ipv6, offset, located_length, port),
+                      "IPv4 fragments are ignored");
+            }
+        }
+        uint8_t undersized[60];
+        check(make_raw_udp_event_frame(undersized, sizeof(undersized), false, mac, source4, payload, payload_length, 1) == 0,
+              "the raw frame builder rejects an undersized buffer");
+
+        const auto build = [](size_t count, long double delay_ns, long double rate_ppm, long double jitter_ns)
+        {
+            std::array<UdpHardwareSample, MaxUdpHardwareSamples> samples{};
+            const long double ratio = 1.0L + rate_ppm / 1000000.0L;
+            for (size_t index = 0; index < count; ++index)
+            {
+                const long double jitter = (index % 2 ? jitter_ns : -jitter_ns);
+                samples[index].master_sync_ns = static_cast<long double>(index) * 1000000000.0L;
+                samples[index].local_sync_ns = samples[index].master_sync_ns * ratio;
+                samples[index].local_interval_ns = 2000000.0L;
+                samples[index].master_interval_ns = 2000000.0L / ratio + 2.0L * (delay_ns + jitter);
+            }
+            return samples;
+        };
+        UdpHardwareSummary summary{};
+        auto samples = build(8, 5000.0L, 40.0L, 50.0L);
+        check(classify_udp_hardware(samples.data(), 8, 8, 100000.0L, 2000.0L, summary) == Result::Pass &&
+                  summary.rate_estimated && std::fabs(summary.rate_offset_ppm - 40.0L) < 0.01L &&
+                  std::fabs(summary.median_ns - 5000.0L) < 1.0L && summary.spread_ns <= 101.0L,
+              "consistent hardware timestamps pass with rate-corrected median and spread");
+        samples = build(8, 5000.0L, 0.0L, 0.0L);
+        samples[2].master_interval_ns += 20000.0L;
+        check(classify_udp_hardware(samples.data(), 8, 8, 100000.0L, 2000.0L, summary) == Result::Pass &&
+                  std::fabs(summary.median_ns - 5000.0L) < 1.0L && summary.maximum_ns > 14000.0L,
+              "one outlier does not move the median or interquartile spread");
+        samples = build(8, 5000.0L, 0.0L, 5000.0L);
+        check(classify_udp_hardware(samples.data(), 8, 8, 100000.0L, 2000.0L, summary) == Result::Fail,
+              "software-like timestamp jitter fails the spread limit");
+        samples = build(8, -3000.0L, 0.0L, 0.0L);
+        check(classify_udp_hardware(samples.data(), 8, 8, 100000.0L, 2000.0L, summary) == Result::Fail,
+              "a negative path delay fails");
+        samples = build(8, 150000.0L, 0.0L, 0.0L);
+        check(classify_udp_hardware(samples.data(), 8, 8, 100000.0L, 2000.0L, summary) == Result::Fail,
+              "an implausibly large path delay fails");
+        samples = build(8, 5000.0L, 1500.0L, 0.0L);
+        check(classify_udp_hardware(samples.data(), 8, 8, 100000.0L, 2000.0L, summary) == Result::Fail,
+              "a tester/master rate difference beyond 1000 ppm fails");
+        samples = build(8, 5000.0L, 0.0L, 0.0L);
+        samples[3].master_sync_ns += 500000.0L;
+        check(classify_udp_hardware(samples.data(), 8, 8, 100000.0L, 2000.0L, summary) == Result::Pass &&
+                  summary.max_sync_timeline_deviation_ns == 500000.0L,
+              "bounded Sync timeline variation passes while reporting its maximum deviation");
+        samples[3].master_sync_ns += 1000000.0L;
+        check(classify_udp_hardware(samples.data(), 8, 8, 100000.0L, 2000.0L, summary) == Result::Fail &&
+                  summary.max_sync_timeline_deviation_ns == 1500000.0L,
+              "master Sync timeline jump fails even when all E2E path delays are unchanged");
+        samples = build(8, 5000.0L, 0.0L, 0.0L);
+        samples[3].master_sync_ns = samples[2].master_sync_ns;
+        check(classify_udp_hardware(samples.data(), 8, 8, 100000.0L, 2000.0L, summary) == Result::Fail,
+              "repeated master Sync timestamp fails despite plausible E2E path delays");
+        samples = build(4, 5000.0L, 0.0L, 0.0L);
+        samples[1].master_sync_ns += 2000000.0L;
+        check(classify_udp_hardware(samples.data(), 4, 4, 100000.0L, 2000.0L, summary) == Result::Fail,
+              "the four-exchange L2 scenario also detects Sync timeline inconsistency");
+        samples = build(8, 5000.0L, 0.0L, 0.0L);
+        check(classify_udp_hardware(samples.data(), 7, 8, 100000.0L, 2000.0L, summary) == Result::Fail &&
+                  classify_udp_hardware(samples.data(), 0, 0, 100000.0L, 2000.0L, summary) == Result::Fail,
+              "too few samples fail");
+    }
+}
+
+namespace
+{
+    void cadence_time_and_membership()
+    {
+        Message message{};
+        message.log_interval = 0;
+        Cadence cadence{};
+        for (unsigned index = 0; index < 5; ++index)
+        {
+            message.sequence = static_cast<uint16_t>(65534 + index);
+            cadence.accept(message, 1000000 + index * 1000000LL);
+        }
+        check(cadence.pass(), "measured cadence accepts consecutive sequence rollover");
+        message.sequence++;
+        cadence.accept(message, 7000000);
+        check(!cadence.pass(), "large interarrival jitter fails despite advertised interval");
+        Cadence too_short{};
+        too_short.accept(message, 1);
+        check(!too_short.pass(), "one advertised interval is not timing evidence");
+        Cadence wrong_mean{};
+        for (unsigned index = 0; index < 5; ++index)
+        {
+            message.sequence = static_cast<uint16_t>(index);
+            wrong_mean.accept(message, 1 + index * 1300000LL);
+        }
+        check(!wrong_mean.pass(), "30 percent mean error fails though individual jitter is tolerated");
+
+        const uint64_t utc = 3908988800ULL << 32;
+        long double error = 0;
+        check(consistent_time({1700000037, 500000000}, 37, 1500000, utc, 1000000, 10000, error) &&
+                  std::fabs(error) < 1,
+              "NTP UTC and PTP TAI projected by contemporaneous monotonic delta");
+        check(!consistent_time({1700000037, 610000000}, 37, 1500000, utc, 1000000, 0, error),
+              "110 ms cross-protocol error fails");
+        check(!consistent_time({1700000037, 590000000}, 37, 1500000, utc, 1000000, 11000, error),
+              "uncertainty must fit inside the 100 ms limit");
+        check(!consistent_time({1700000037, 500000000}, 37, 1500000, utc, 1000000, 20001, error),
+              "excessive NTP RTT cannot hide inconsistency");
+        const uint64_t era1 = (static_cast<uint64_t>((2200000000ULL + 2208988800ULL) & 0xffffffff) << 32);
+        check(consistent_time({2200000037ULL, 0}, 37, 1000000, era1, 1000000, 0, error),
+              "post-2036 NTP era is unfolded without host wall time");
+
+        const uint8_t mac[] = {2, 1, 2, 3, 4, 5};
+        const uint8_t source4[] = {192, 0, 2, 20};
+        const uint8_t source6[] = {0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 20};
+        for (bool ipv6 : {false, true})
+        {
+            uint8_t frame[128]{};
+            const size_t query_length = make_membership_query(frame, mac, ipv6 ? source6 : source4, ipv6);
+            check(!membership_report(frame, query_length, ipv6), "our general query never counts as a DUT membership report");
+            uint8_t *ip = frame + 14;
+            uint8_t *report = ip + (ipv6 ? 48 : 24);
+            report[0] = ipv6 ? 131 : 0x16;
+            report[1] = 0;
+            write16(report + 2, 0);
+            write16(report + 4, 0);
+            std::memcpy(report + (ipv6 ? 8 : 4), ipv6 ? UdpIpv6GroupBytes : UdpIpv4GroupBytes, ipv6 ? 16 : 4);
+            auto repair = [&]()
+            {
+                write16(report + 2, 0);
+                const uint32_t pseudo = ipv6 ? checksum_sum(ip + 8, 32) + 24 + 58 : 0;
+                write16(report + 2, static_cast<uint16_t>(~checksum_fold(checksum_sum(report, ipv6 ? 24 : 8, pseudo))));
+            };
+            repair();
+            check(membership_report(frame, query_length, ipv6), "checksummed IGMPv2/MLDv1 PTP group report accepted");
+            report[ipv6 ? 23 : 7] ^= 1;
+            repair();
+            check(!membership_report(frame, query_length, ipv6), "unrelated group ignored even with a valid checksum");
+            report[ipv6 ? 23 : 7] ^= 1;
+            repair();
+            report[2] ^= 1;
+            check(!membership_report(frame, query_length, ipv6), "bad report checksum rejected");
+            check(!membership_report(frame, query_length - 10, ipv6), "truncated membership frame rejected");
+
+            make_membership_query(frame, mac, ipv6 ? source6 : source4, ipv6);
+            const size_t report_size = ipv6 ? 28 : 16;
+            const size_t ip_header = ipv6 ? 48 : 24;
+            const size_t frame_size = std::max<size_t>(60, 14 + ip_header + report_size);
+            std::memset(report, 0, report_size);
+            report[0] = ipv6 ? 143 : 0x22;
+            write16(report + 6, 1);
+            report[8] = 2; // MODE_IS_EXCLUDE with an empty source list is active any-source membership.
+            std::memcpy(report + 12, ipv6 ? UdpIpv6GroupBytes : UdpIpv4GroupBytes, ipv6 ? 16 : 4);
+            write16(ip + (ipv6 ? 4 : 2), static_cast<uint16_t>(report_size + (ipv6 ? 8 : 24)));
+            if (!ipv6)
+            {
+                write16(ip + 10, 0);
+                write16(ip + 10, checksum_finish(checksum_add(0, ip, 24)));
+            }
+            auto repair_records = [&]()
+            {
+                write16(report + 2, 0);
+                const uint32_t pseudo = ipv6 ? checksum_sum(ip + 8, 32) + static_cast<uint32_t>(report_size) + 58 : 0;
+                write16(report + 2, static_cast<uint16_t>(~checksum_fold(checksum_sum(report, report_size, pseudo))));
+            };
+            repair_records();
+            check(membership_report(frame, frame_size, ipv6), "IGMPv3/MLDv2 active exclusion-mode PTP record accepted");
+            report[8] = 1;
+            repair_records();
+            check(!membership_report(frame, frame_size, ipv6), "empty INCLUDE record is a leave, not membership evidence");
+            report[8] = 2;
+            report[11] = 1;
+            repair_records();
+            check(!membership_report(frame, frame_size, ipv6), "overrunning source list cannot prove membership");
+        }
+        check(requires_operator(Test::ExtendedGnssLoss) && udp_requires_operator(UdpTest::Membership) &&
+                  udp_requires_operator(UdpTest::ExtendedGnssLoss),
+              "new fixture scenarios are assisted");
+        check(udp_involves_ntp(UdpTest::TimeConsistency) && udp_involves_ntp(UdpTest::CrossTimeConsistency) &&
+                  !udp_compatible_with_timeserver_mode(UdpTest::TimeConsistency, FirmwareMode::PtpL3Only),
+              "time comparisons require combined NTP/L3 capability");
     }
 }
 
@@ -2769,6 +3220,7 @@ int main()
         {"TLV boundaries and authentication fail-closed", tlv_boundaries_and_authentication},
         {"signed corrections including INT64_MIN", signed_corrections},
         {"hardware Sync RX with untimestamped PTP general messages", receive_timestamp_policy},
+        {"coherent software fallback for missing hardware event timestamps", measurement_fallback},
         {"pairing, expiration and sequence wrap", pairing},
         {"delay response matching and request wire image", delay_exchange},
         {"measurements and correction arithmetic", measurements},
@@ -2791,6 +3243,7 @@ int main()
         {"dataset changes and self-GM reflection: exact signed/unsigned same-source fixtures and boundaries", dataset_change_fixtures},
         {"dataset requalification and both overlapping-master expiry orders: decisive independent timing", dataset_and_overlap_timing},
         {"standby GNSS interaction: startup requalification, continuous polling and long-prompt lease cleanup", standby_timing_and_refresh},
+        {"assisted recovery: PPS withdrawal bound and power-cycle readiness evidence", assisted_recovery_evidence},
         {"additional selection, authentication and invalid-refresh fixtures", additional_selection_and_authentication_fixtures},
         {"instrumented startup reference bounds and inconclusive timing", startup_reference_classification},
         {"ranking precedence: exact twelve-case wire matrix, field limits and reference DUT coverage", precedence_matrix_and_boundaries},
@@ -2798,6 +3251,8 @@ int main()
         {"sequence policy: exact signed/unsigned fixtures, qualification, rejected refresh and rollover timing", sequence_policy_fixtures_and_timing},
         {"interval policy: negative/long/unsupported signed fixtures and decisive ranked/legacy expiry deadlines", interval_policy_fixtures_and_timing},
         {"policy classification, cleanup, cancellation and unattended-first display ordering", policy_classification_and_ordering},
+        {"L3 UDP hardware-timestamp raw frames, snoop parsing and path-delay classification", udp_hardware_frames_and_classification},
+        {"measured cadence, monotonic NTP/PTP consistency and raw IGMP/MLD evidence", cadence_time_and_membership},
     };
     size_t failures = 0;
     for (const auto &test : cases)

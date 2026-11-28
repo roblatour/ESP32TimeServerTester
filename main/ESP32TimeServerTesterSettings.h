@@ -1,4 +1,4 @@
-// ESP32TimeServerTester v2
+// ESP32TimeServerTester v2.1
 // Copyright Rob Latour, 2026
 // License: MIT
 // Website: https://github.com/roblatour/ESP32TimeServerTester
@@ -13,7 +13,7 @@
 constexpr char Hostname[] = "ESP32TimeServerTester";
 
 // Native HTTP Over The Ethernet updates; password is in ESP32TimeServerTesterSettingsSecret.h.
-#define OTE_UPDATES_ENABLED 1 // 0 = disabled, 1 = enabled
+#define OTE_UPDATES_ENABLED 1             // 0 = disabled, 1 = enabled
 static constexpr uint16_t OTEPort = 3232; // (TCP)
 static constexpr unsigned int OTEReceiveTimeoutSeconds = 15;
 static constexpr unsigned int OTEMaxUploadTimeSeconds = 300;
@@ -35,6 +35,7 @@ static constexpr bool PtpTestsEnabled = true;
 // Negative tests verify that the DUT safely handles invalid or unexpected input:
 // an invalid request is sent and the DUT is expected to reject it or otherwise
 // avoid treating it as a valid request.
+// This opt-in also gates NTP malformed-packet and unsupported PTP-message tests.
 static constexpr bool PtpNegativeTestsEnabled = true;
 
 // PTP L2 foreign-candidate tests verify how the DUT qualifies, ranks, and rejects
@@ -42,9 +43,9 @@ static constexpr bool PtpNegativeTestsEnabled = true;
 // scenarios and therefore require an isolated, authorized test link.
 static constexpr bool PtpSuppressionTestEnabled = true;
 
-// PTP assisted tests require the operator to perform or confirm physical actions,
+// Assisted tests (including extended NTP GNSS loss) perform physical actions,
 // such as interrupting and restoring the DUT's GNSS, PPS, or Ethernet connection.
-// Standby, startup, rotation and GNSS/PPS/restart fixture prompts allow ten minutes.
+// All assisted operator prompts allow two minutes.
 // Assisted standby scenarios also require the foreign-candidate opt-in.
 static constexpr bool PtpAssistedTestsEnabled = true;
 
@@ -78,8 +79,11 @@ static constexpr uint8_t PtpObservationSamples = 8;
 static constexpr uint32_t PtpResponseWindowMs = 500;
 static constexpr uint32_t PtpRequestIntervalMs = 250;
 static constexpr uint32_t PtpProcessingAllowanceMs = 250;
-static constexpr uint32_t PtpRecoveryMs = 60000;
+static constexpr uint32_t PtpRecoveryMs = 90000; // using 90 s for extended recovery scenarios; change to 60 s if strong satellite reception is expected; allowed range: 1000 to 600000 (ms);
 static constexpr uint32_t PtpOperatorPhaseTimeoutMs = 120000;
+// L3 UDP hardware-timestamp test: limits on the median mean path delay and its interquartile spread.
+static constexpr uint32_t PtpUdpHardwareMaxPathDelayNs = 100000;
+static constexpr uint32_t PtpUdpHardwareMaxSpreadNs = 2000;
 
 static constexpr uint32_t PtpSequenceSeed = 65532;
 static constexpr uint16_t PtpCombinedRequestsPerSecond = 10;
@@ -117,6 +121,8 @@ static_assert(PtpRequestIntervalMs >= 100 && PtpRequestIntervalMs <= 5000);
 static_assert(PtpProcessingAllowanceMs <= 5000);
 static_assert(PtpRecoveryMs >= 1000 && PtpRecoveryMs <= 600000);
 static_assert(PtpOperatorPhaseTimeoutMs >= 1000 && PtpOperatorPhaseTimeoutMs <= 600000);
+static_assert(PtpUdpHardwareMaxPathDelayNs >= 1000 && PtpUdpHardwareMaxPathDelayNs <= 10000000);
+static_assert(PtpUdpHardwareMaxSpreadNs >= 100 && PtpUdpHardwareMaxSpreadNs <= PtpUdpHardwareMaxPathDelayNs);
 static_assert(PtpSequenceSeed <= 65535);
 static_assert(PtpRotationFixtureKeyId > 0 && PtpRotationFixtureKeyId <= 65535);
 static_assert(sizeof(PtpRotationFixtureKeyValue) == 33);
@@ -134,7 +140,16 @@ static constexpr bool WS2812_RGB_enabled = true;
 static constexpr int RGB_LED_Brightness_Percent = 60; // 0-100%
 
 // GPIO pin definitions for a WS2812 RGB LED module
-static constexpr int WS2812DataPin = 4;
+static constexpr int WS2812DataPin = 2;
+
+// When true, relay-backed tests run without operator prompts and are grouped as unassisted.
+// Extended GNSS-loss tests switch both GNSS UART and PPS; membership tests switch the server link.
+static constexpr bool AutomateAssistedTesting = true;
+static constexpr bool ShowRelayCheckButtons = false;
+static constexpr int GnssRelayGpio = 3;
+static constexpr int PpsRelayGpio = 4;
+static constexpr int ServerLinkRelayGpio = 5;
+static constexpr int DutPowerRelayGpio = 6;
 
 // WaveShare ESP32-P4-ETH IP101 Ethernet PHY wiring.
 static constexpr int EthernetMdcGpio = 31;

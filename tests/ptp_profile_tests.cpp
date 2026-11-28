@@ -26,7 +26,7 @@ namespace
 #include "types.inc"
 
     constexpr char NvsNamespace[] = "tester";
-    constexpr char TargetHistoryNvsKey[] = "profiles_v5";
+    constexpr char TargetHistoryNvsKey[] = "profiles_v7";
     constexpr char Tag[] = "profile_test";
     constexpr bool WS2812_RGB_enabled = true;
     constexpr int ESP_OK = 0;
@@ -58,12 +58,18 @@ namespace
             throw std::runtime_error("unexpected simulated NVS failure: " + std::to_string(error));
     }
 
-    template <typename... Args> void warning(Args...) { ++warning_count; }
+    template <typename... Args>
+    void warning(Args...) { ++warning_count; }
     const char *esp_err_to_name(int error)
     {
-        return error == ESP_OK ? "OK" : error == ESP_ERR_NVS_NOT_FOUND ? "NOT_FOUND" : "INVALID_LENGTH";
+        return error == ESP_OK ? "OK" : error == ESP_ERR_NVS_NOT_FOUND ? "NOT_FOUND"
+                                                                       : "INVALID_LENGTH";
     }
-    int nvs_open(const char *, int, nvs_handle_t *handle) { *handle = 1; return ESP_OK; }
+    int nvs_open(const char *, int, nvs_handle_t *handle)
+    {
+        *handle = 1;
+        return ESP_OK;
+    }
     int nvs_get_blob(nvs_handle_t, const char *key, void *output, size_t *size)
     {
         const auto item = nvs_data.find(key);
@@ -101,7 +107,11 @@ namespace
         nvs_operations.push_back(std::string("erase:") + key);
         return ESP_OK;
     }
-    int nvs_commit(nvs_handle_t) { ++commit_count; return ESP_OK; }
+    int nvs_commit(nvs_handle_t)
+    {
+        ++commit_count;
+        return ESP_OK;
+    }
     void nvs_close(nvs_handle_t) {}
     bool is_self_target(const char *text) { return std::strcmp(text, "192.0.2.10") == 0; }
     bool valid_ptp_mac(const char *) { return true; }
@@ -110,14 +120,21 @@ namespace
 #define ESP_LOGW(...) warning(__VA_ARGS__)
 #include "helpers.inc"
 
-    struct Metadata { const char *project_name; const char *version; };
+    struct Metadata
+    {
+        const char *project_name;
+        const char *version;
+        const char *build_date;
+        const char *build_time;
+    };
     Metadata *get_app_metadata()
     {
-        static Metadata metadata{"ESP32TimeServerTester", "test"};
+        static Metadata metadata{"ESP32TimeServerTester", "test", "2026-01-01", "00:00:00"};
         return &metadata;
     }
 
-    template <size_t Size> void set(char (&destination)[Size], const char *value)
+    template <size_t Size>
+    void set(char (&destination)[Size], const char *value)
     {
         const int length = std::snprintf(destination, Size, "%s", value);
         check(length >= 0 && static_cast<size_t>(length) < Size, "fixture string fits");
@@ -156,27 +173,27 @@ namespace
         old.ptp_domain = 6;
         old.ptp_key.key_id = 44;
         set(old.ptp_key.key_value, "0123456789ABCDEFGHIJKLMNOPQRSTUV");
-        old.firmware_mode = ptp_tester::FirmwareMode::Combined;
+        old.timeserver_mode = ptp_tester::FirmwareMode::Combined;
         check(nvs_set_blob(1, "profiles_v4", &legacy, sizeof(legacy)) == ESP_OK, "v4 history fixture saved");
         add_selected("Alpha");
         nvs_operations.clear();
         load_settings();
         check(s_target_history.count == 1 && std::strcmp(s_profile.target, "Alpha") == 0,
               "selected v4 profile migrates");
-        check(s_profile.firmware_mode == ptp_tester::FirmwareMode::Combined &&
-              std::strcmp(s_profile.ipv4, "192.0.2.20") == 0 &&
-              std::strcmp(s_profile.ipv6, "2001:db8::20") == 0 &&
-              s_profile.ipv4_ntp_port == 123 && s_profile.ipv6_ntp_port == 124 &&
-              s_profile.key.key_id == 42 && s_profile.ptp_key.key_id == 44 &&
-              s_profile.ptp_domain == 6 && s_profile.stress_tests,
+        check(s_profile.timeserver_mode == ptp_tester::FirmwareMode::Combined &&
+                  std::strcmp(s_profile.ipv4, "192.0.2.20") == 0 &&
+                  std::strcmp(s_profile.ipv6, "2001:db8::20") == 0 &&
+                  s_profile.ipv4_ntp_port == 123 && s_profile.ipv6_ntp_port == 124 &&
+                  s_profile.key.key_id == 42 && s_profile.ptp_key.key_id == 44 &&
+                  s_profile.ptp_domain == 6 && s_profile.stress_tests,
               "migration preserves existing NTP, L2, authentication and mode settings");
         check(!s_profile.ptp_udp_ipv4[0] && !s_profile.ptp_udp_ipv6[0] &&
-              s_profile.ptp_udp_domain == DefaultPtpUdpDomain &&
-              s_profile.ptp_udp_withdrawal_ms == DefaultPtpUdpWithdrawalMs,
+                  s_profile.ptp_udp_domain == DefaultPtpUdpDomain &&
+                  s_profile.ptp_udp_withdrawal_ms == DefaultPtpUdpWithdrawalMs,
               "migration initializes disabled L3 families and safe defaults");
-        check(nvs_data.count("profiles_v5") == 1 && nvs_data.count("profiles_v4") == 0 && commit_count == 1,
+        check(nvs_data.count("profiles_v7") == 1 && nvs_data.count("profiles_v4") == 0 && commit_count == 1,
               "migrated history is persisted and legacy key retired");
-        const auto write = std::find(nvs_operations.begin(), nvs_operations.end(), "set:profiles_v5");
+        const auto write = std::find(nvs_operations.begin(), nvs_operations.end(), "set:profiles_v7");
         const auto erase = std::find(nvs_operations.begin(), nvs_operations.end(), "erase:profiles_v4");
         check(write != nvs_operations.end() && erase != nvs_operations.end() && write < erase,
               "new history is written before the legacy key is erased");
@@ -185,19 +202,25 @@ namespace
         set(s_profile.ptp_udp_ipv6, "fe80::20");
         s_profile.ptp_udp_domain = 17;
         s_profile.ptp_udp_withdrawal_ms = 25000;
-        s_profile.firmware_mode = ptp_tester::FirmwareMode::NtpPtpL2PtpL3;
+        s_profile.ntp_holdover_seconds = 0;
+        s_profile.ptp_l2_holdover_seconds = 300;
+        s_profile.ptp_l3_udp_holdover_seconds = 3600;
+        s_profile.timeserver_mode = ptp_tester::FirmwareMode::NtpPtpL2PtpL3;
         s_target_history.entries[0] = s_profile;
         save_settings();
         s_profile = {};
         s_target_history = {};
         load_settings();
         check(std::strcmp(s_profile.ptp_udp_ipv4, "192.0.2.20") == 0 &&
-              std::strcmp(s_profile.ptp_udp_ipv6, "fe80::20") == 0 &&
-              s_profile.ptp_udp_domain == 17 && s_profile.ptp_udp_withdrawal_ms == 25000 &&
-              s_profile.firmware_mode == ptp_tester::FirmwareMode::NtpPtpL2PtpL3,
-              "L3 targets, domain, withdrawal and combined firmware mode survive reload");
+                  std::strcmp(s_profile.ptp_udp_ipv6, "fe80::20") == 0 &&
+                  s_profile.ptp_udp_domain == 17 && s_profile.ptp_udp_withdrawal_ms == 25000 &&
+                  s_profile.timeserver_mode == ptp_tester::FirmwareMode::NtpPtpL2PtpL3,
+              "L3 targets, domain, withdrawal and combined Time Sever mode survive reload");
         check(s_profile.key.key_id == 42 && s_profile.ptp_key.key_id == 44,
               "independent existing keys survive the L3 save/reload");
+        check(s_profile.ntp_holdover_seconds == 0 && s_profile.ptp_l2_holdover_seconds == 300 &&
+                  s_profile.ptp_l3_udp_holdover_seconds == 3600,
+              "zero and distinct transport holdover periods survive profile roundtrip");
 
         reset();
         TargetHistoryStorageV3 older{};
@@ -206,13 +229,13 @@ namespace
         older.entries[0].last_stored = 1;
         const uint8_t invalid = 1;
         check(nvs_set_blob(1, "profiles_v4", &invalid, sizeof(invalid)) == ESP_OK &&
-              nvs_set_blob(1, "profiles_v3", &older, sizeof(older)) == ESP_OK,
+                  nvs_set_blob(1, "profiles_v3", &older, sizeof(older)) == ESP_OK,
               "old and malformed histories initialized");
         add_selected("Legacy");
         load_settings();
         check(warning_count == 1 && std::strcmp(s_profile.target, "Legacy") == 0 &&
-              s_profile.firmware_mode == ptp_tester::FirmwareMode::Unknown &&
-              s_profile.ptp_udp_withdrawal_ms == DefaultPtpUdpWithdrawalMs,
+                  s_profile.timeserver_mode == ptp_tester::FirmwareMode::Unknown &&
+                  s_profile.ptp_udp_withdrawal_ms == DefaultPtpUdpWithdrawalMs,
               "invalid v4 is reported and older v3 history still migrates");
     }
 
@@ -228,11 +251,12 @@ namespace
                           ptp_tester::FirmwareMode::PtpL2PtpL3, ptp_tester::FirmwareMode::NtpPtpL2PtpL3})
         {
             ptp_tester::FirmwareMode parsed{};
-            check(parse_firmware_mode(firmware_mode_text(mode), parsed) && parsed == mode &&
-                  firmware_mode_label(mode)[0] != '\0', "all eight firmware modes round-trip");
+            check(parse_timeserver_mode(timeserver_mode_text(mode), parsed) && parsed == mode &&
+                      timeserver_mode_label(mode)[0] != '\0',
+                  "all eight Time Sever modes round-trip");
         }
         ptp_tester::FirmwareMode parsed{};
-        check(!parse_firmware_mode("Unexpected", parsed), "unknown firmware mode is rejected");
+        check(!parse_timeserver_mode("Unexpected", parsed), "unknown Time Sever mode is rejected");
     }
 
     ResponseBuffer options_for_full_history()
@@ -259,7 +283,7 @@ namespace
             entry.ptp_udp_domain = 255;
             entry.ptp_udp_withdrawal_ms = 60000;
             entry.stress_tests = true;
-            entry.firmware_mode = ptp_tester::FirmwareMode::NtpPtpL2PtpL3;
+            entry.timeserver_mode = ptp_tester::FirmwareMode::NtpPtpL2PtpL3;
             char escaped_target[TargetNameSize * 6];
             html_escape(entry.target, escaped_target, sizeof(escaped_target));
             char ipv4_port[6], ipv6_port[6], key_id[6], ptp_key_id[6];
@@ -323,21 +347,21 @@ namespace
         set(s_profile.key.key_value, "ABCDEFGHIJKLMNOPQRSTUVWXYZ123456");
         s_profile.ptp_key.key_id = 8;
         set(s_profile.ptp_key.key_value, "0123456789ABCDEFGHIJKLMNOPQRSTUV");
-        s_profile.firmware_mode = ptp_tester::FirmwareMode::NtpPtpL2PtpL3;
+        s_profile.timeserver_mode = ptp_tester::FirmwareMode::NtpPtpL2PtpL3;
         ResponseBuffer options = options_for_full_history();
         const std::string page = render_page(s_profile, options);
         check(page.find("data-ptp-udp-ipv4=") != std::string::npos &&
-              page.find("name=\"ptp_udp_ipv6\"") != std::string::npos &&
-              page.find("name=\"ptp_udp_domain\"") != std::string::npos &&
-              page.find("name=\"ptp_udp_withdrawal\"") != std::string::npos,
+                  page.find("name=\"ptp_udp_ipv6\"") != std::string::npos &&
+                  page.find("name=\"ptp_udp_domain\"") != std::string::npos &&
+                  page.find("name=\"ptp_udp_withdrawal\"") != std::string::npos,
               "settings and saved options expose all UDP fields");
         check(page.find("ptp_udp_key") == std::string::npos, "L3 UDP has no symmetric-key setting");
         const std::string report = render_report_header();
         check(report.find("192.0.2.20") != std::string::npos && report.find("fe80::20") != std::string::npos &&
-              report.find("25000 ms") != std::string::npos && report.find("224.0.1.129") != std::string::npos,
+                  report.find("25000 ms") != std::string::npos && report.find("224.0.1.129") != std::string::npos,
               "downloadable report includes UDP settings and multicast details");
         check(report.find(s_profile.key.key_value) == std::string::npos &&
-              report.find(s_profile.ptp_key.key_value) == std::string::npos,
+                  report.find(s_profile.ptp_key.key_value) == std::string::npos,
               "report continues to redact NTP and L2 PTP keys");
         std::ofstream file("rendered_page.html", std::ios::binary);
         file << page;

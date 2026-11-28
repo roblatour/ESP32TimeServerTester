@@ -36,6 +36,19 @@ namespace ptp_tester
             }
         }
 
+        // Tester-originated Pdelay_Req, Signaling and Management probes have no fixed body size;
+        // they are signed over their declared messageLength.
+        bool auth_variable_body(uint8_t type)
+        {
+            switch (type & 0x0f)
+            {
+            case 2:
+            case 12:
+            case 13: return true;
+            default: return false;
+            }
+        }
+
         uint16_t auth_read16(const uint8_t *bytes)
         {
             return static_cast<uint16_t>((static_cast<uint16_t>(bytes[0]) << 8) | bytes[1]);
@@ -149,7 +162,8 @@ namespace ptp_tester
     bool Authenticator::append(uint8_t *message, size_t capacity, size_t &length) const
     {
         if (!ready_ || message == nullptr || length < 34 || length > capacity || capacity - length < AuthTlvSize ||
-            auth_body_size(message[0]) != length || auth_read16(message + 2) != length || message[1] != 0x12)
+            (!auth_variable_body(message[0]) && auth_body_size(message[0]) != length) ||
+            auth_read16(message + 2) != length || message[1] != 0x12)
         {
             auth_error("signing buffer/header", -1);
             return false;
@@ -176,7 +190,12 @@ namespace ptp_tester
     {
         if (message == nullptr || length < 34 || auth_read16(message + 2) != length)
             return AuthResult::Malformed;
-        const size_t body = auth_body_size(message[0]);
+        size_t body = auth_body_size(message[0]);
+        if (body == 0 && auth_variable_body(message[0]))
+            body = length >= 34 + AuthTlvSize && message[1] == 0x12 &&
+                           auth_read16(message + length - AuthTlvSize) == 0x8009
+                       ? length - AuthTlvSize
+                       : length;
         if (body == 0 || length < body)
             return AuthResult::Malformed;
         if (length == body)
