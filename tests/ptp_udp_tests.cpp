@@ -848,6 +848,28 @@ namespace
               "service continuing past the withdrawal bound fails despite successful restoration");
         check(sim.restore_callbacks == 1, "failed withdrawal still requests restoration");
 
+        for (const auto &families : {configuration(true, false), configuration(false, true), configuration(true, true)})
+        {
+            reset();
+            check(execute(UdpTest::ServiceToggle, families, evidence) == Result::Pass,
+                  "WebUI toggle verifies healthy, silent and freshly recovered service on the configured families");
+            check(sim.fault_callbacks == 1 && sim.restore_callbacks == 1 && sim.assisted_action == Test::ServiceToggle &&
+                      sim.restored_at - sim.fault_at >= families.timeout_ms * 1000LL,
+                  "WebUI toggle uses the manual phases and keeps the service off for the full observation window");
+        }
+        reset();
+        sim.keep_service_on_fault = true;
+        check(execute(UdpTest::ServiceToggle, configuration(true, true), evidence) == Result::Fail && sim.restore_callbacks == 1,
+              "continued PTP traffic while disabled fails the WebUI toggle but still prompts for re-enable");
+        reset();
+        sim.ignore_valid_from = 2;
+        check(execute(UdpTest::ServiceToggle, configuration(true, false), evidence) == Result::Fail && sim.restore_callbacks == 1,
+              "fresh announcements without a fresh Delay_Resp do not demonstrate re-enable recovery");
+        reset();
+        sim.omit_follow_up = true;
+        check(execute(UdpTest::ServiceToggle, configuration(true, false), evidence) == Result::CouldNotRun && sim.fault_callbacks == 0,
+              "an incomplete two-step baseline never prompts the operator to turn off PTP");
+
         for (bool ipv6 : {false, true})
         {
             for (uint32_t holdover : {0U, 180U})

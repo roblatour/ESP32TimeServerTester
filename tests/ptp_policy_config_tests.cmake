@@ -179,11 +179,75 @@ if(PTP_POLICY_AVAILABLE)
     message(FATAL_ERROR "Per-transport contract accepted a shortened named holdover bound")
 endif()
 
+set(cpp_defaults "#include \"ESP32TimeServerSettingsSecrets.h\"
+inline std::atomic<bool> ntpAuthenticationRequired{false};
+inline std::atomic<int> ptpL2Domain{7};
+inline std::atomic<int> ptpL2LogSyncInterval{1};
+inline std::atomic<int> ptpL2LogAnnounceInterval{2};
+inline std::atomic<int> ptpL2ForeignAnnounceTimeoutSeconds{15};
+inline std::atomic<bool> ptpL2MasterSelectionEnabled{true};
+static constexpr size_t ptpL2ForeignMasterCapacity = 12;
+inline std::atomic<bool> ptpL2AuthenticationEnabled{true};
+inline std::atomic<bool> ptpL2AuthenticationRequired{false};
+inline std::atomic<int> ptpL2AuthenticationSpp{3};
+inline uint32_t ptpL2AuthenticationActiveKeyId = 123U;
+")
+string(REPLACE "PTP_L2_MASTER_SELECTION_ENABLED != 0, PTP_L2_FOREIGN_ANNOUNCE_TIMEOUT_SECONDS * 1000000LL
+2000000LL << PTP_L2_LOG_ANNOUNCE_INTERVAL"
+               "static ptp::MasterSelection<ptpL2ForeignMasterCapacity> s_ptp_l2_master_selection{};
+s_ptp_l2_master_selection.configure_before_start(ptpL2MasterSelectionEnabled,
+                                                ptpL2ForeignAnnounceTimeoutSeconds * 1000000LL,
+                                                2000000LL << ptpL2LogAnnounceInterval);"
+               runtime_policy "${named_holdover_runtime}")
+string(REPLACE "ptp_time_qualified(ptpL2HoldoverDurationUs) &&" "ptp_l2_policy_current() && ptp_time_qualified(ptpL2HoldoverDurationUs) &&"
+               runtime_policy "${runtime_policy}")
+set(runtime_auth "return ptpL2AuthenticationRequired ? ptp_l2_auth_result_t::authentication_required : ptp_l2_auth_result_t::unauthenticated;")
+set(runtime_settings_path "${current_fixture}/main/ESP32TimeServerSettings.h")
+set(runtime_path "${current_fixture}/main/main.cpp")
+set(runtime_auth_path "${current_fixture}/main/custom/ptp_l2_auth.cpp")
+file(WRITE "${runtime_settings_path}" "${cpp_defaults}")
+file(WRITE "${runtime_path}" "${runtime_policy}")
+file(WRITE "${runtime_auth_path}" "${runtime_auth}")
+ptp_extract_policy("${current_fixture}")
+if(NOT PTP_POLICY_AVAILABLE EQUAL 1 OR NOT PTP_POLICY_SELECTION EQUAL 1 OR NOT PTP_POLICY_CAPACITY EQUAL 12 OR
+   NOT PTP_POLICY_DOMAIN EQUAL 7 OR NOT PTP_POLICY_LOG_SYNC EQUAL 1 OR NOT PTP_POLICY_LOG_ANNOUNCE EQUAL 2 OR
+   NOT PTP_POLICY_FOREIGN_MS EQUAL 15000 OR NOT PTP_POLICY_QUALIFICATION_MS EQUAL 3500 OR
+   NOT PTP_POLICY_AUTH_ENABLED EQUAL 1 OR NOT PTP_POLICY_AUTH_REQUIRED EQUAL 0 OR NOT PTP_POLICY_NTP_REQUIRED EQUAL 0 OR
+   NOT PTP_POLICY_SPP EQUAL 3 OR NOT PTP_POLICY_KEY_ID EQUAL 123 OR
+   NOT PTP_POLICY_PROVENANCE STREQUAL "public-source-contract-v4-defaults-not-runtime-attestation")
+    message(FATAL_ERROR "C++ defaults did not yield the expected policy with source-only provenance")
+endif()
+set(cpp_identity "${PTP_POLICY_IDENTITY}")
+string(REPLACE "ntpAuthenticationRequired{false}" "ntpAuthenticationRequired{true}" cpp_required "${cpp_defaults}")
+string(REPLACE "ptpL2AuthenticationRequired{false}" "ptpL2AuthenticationRequired{true}" cpp_required "${cpp_required}")
+file(WRITE "${runtime_settings_path}" "${cpp_required}")
+ptp_extract_policy("${current_fixture}")
+if(NOT PTP_POLICY_AVAILABLE EQUAL 1 OR NOT PTP_POLICY_AUTH_REQUIRED EQUAL 1 OR
+   NOT PTP_POLICY_NTP_REQUIRED EQUAL 1 OR PTP_POLICY_IDENTITY STREQUAL cpp_identity)
+    message(FATAL_ERROR "Changed C++ authentication defaults did not refresh the policy and its identity")
+endif()
+foreach(bad "// inline std::atomic<bool> ntpAuthenticationRequired{false}"
+            "inline std::atomic<bool> ntpAuthenticationRequired{option}"
+            "inline std::atomic<bool> ntpAuthenticationRequired{false};\ninline std::atomic<bool> ntpAuthenticationRequired{true}")
+    string(REPLACE "inline std::atomic<bool> ntpAuthenticationRequired{false}" "${bad}" invalid "${cpp_defaults}")
+    file(WRITE "${runtime_settings_path}" "${invalid}")
+    ptp_extract_policy("${current_fixture}")
+    if(PTP_POLICY_AVAILABLE OR PTP_POLICY_NTP_REQUIRED OR NOT PTP_POLICY_IDENTITY STREQUAL "unavailable")
+        message(FATAL_ERROR "Unvalidated C++ defaults or stale policy accepted: ${bad}")
+    endif()
+endforeach()
+file(WRITE "${runtime_settings_path}" "${cpp_defaults}")
+file(WRITE "${runtime_auth_path}" "// ${runtime_auth}")
+ptp_extract_policy("${current_fixture}")
+if(PTP_POLICY_AVAILABLE)
+    message(FATAL_ERROR "C++ settings were accepted without the matching authentication contract")
+endif()
+
 if(DEFINED PTP_POLICY_SOURCE_DIR)
     ptp_extract_policy("${PTP_POLICY_SOURCE_DIR}")
     if(NOT PTP_POLICY_AVAILABLE EQUAL 1 OR
-       NOT PTP_POLICY_PROVENANCE MATCHES "^public-source-contract-v[23]-not-runtime-attestation$")
+       NOT PTP_POLICY_PROVENANCE MATCHES "^public-source-contract-v([23]|4-defaults)-not-runtime-attestation$")
         message(FATAL_ERROR "Configured current server source did not satisfy the public policy contract")
     endif()
 endif()
-message(STATUS "PASS: legacy/current/holdover extraction, cached/hash changes, optional/required policy without secrets, timing/bounds, duplicate definitions, comments and missing contract")
+message(STATUS "PASS: legacy/current/holdover and C++ default extraction, cached/hash changes, optional/required policy without secrets, timing/bounds, duplicate definitions, comments and missing contract")

@@ -1,4 +1,4 @@
-# ESP32 Time Server Tester (version 2.1)
+# ESP32 Time Server Tester (version 2.2)
 
 **ESP32 Time Server Tester** is a Network Time Protocol (NTP) and Precision Time Protocol (PTP) Time Server testing application designed to run on an ESP32-P4 development board with an Ethernet connection (as these are inexpensive yet capable of hardware timestamping over Ethernet Layer 2, IPv4, and IPv6).  It is an ideal companion to [ESP32TimeServer](https://github.com/roblatour/ESP32TimeServer) or any other local NTP or PTP Time Server solution under development.
 
@@ -269,10 +269,10 @@ Important Notes:<br>
    | 29-62   | PTP L2 (incl. combined NTP), no assistance                              |
    | 63-74   | IPv4 PTP L3 UDP, no operator assistance                                 |
    | 75-88   | IPv6 / dual-stack PTP L3 UDP, no assistance                             |
-   | 89-90   | IPv4 / IPv6 NTP, relay or operator                                      |
-   | 91-103  | PTP L2 (incl. combined NTP), relay or operator; 100-101 are manual only |
-   | 104-109 | IPv4 PTP L3 UDP, relay or operator                                      |
-   | 110-115 | IPv6 PTP L3 UDP, relay or operator                                      |
+   | 89-91   | IPv4 / IPv6 NTP, relay or operator                                      |
+   | 92-104  | PTP L2 (incl. combined NTP), relay or operator; 100-101 are manual only |
+   | 105-110 | IPv4 PTP L3 UDP, relay or operator                                      |
+   | 111-117 | IPv6 PTP L3 UDP, relay or operator                                      |
 
    Combined NTP/PTP tests are grouped by their PTP transport. When `AutomateAssistedTesting`
    is `true`, the web UI's **Run unassisted** PTP buttons include the relay-backed tests.
@@ -289,7 +289,7 @@ Important Notes:<br>
    rerunning the relevant recovery test. Skip does not bypass those checks.
 6. Click **Download report** to download a Markdown report containing the
    settings, results, and detailed evidence. Key values are redacted. Here is
-   an [example report](./misc/ESP32TimeServerTester_ESP32TimeServer_Test_(ULA).md).
+   an [example report](./misc/example_report_1.md).
 
 
 >Note: Testing is best conducted when strong satellite reception is expected.

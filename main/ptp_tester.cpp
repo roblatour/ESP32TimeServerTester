@@ -17,7 +17,6 @@
 #include <cstdarg>
 #include <cstring>
 #include <cstdlib>
-#include <limits>
 #include <memory>
 #include <new>
 
@@ -547,19 +546,6 @@ namespace ptp_tester
             return Result::Fail;
         }
 
-        Result classify_startup_reference(int64_t earliest_start, int64_t latest_start, int64_t listening_us,
-                                          int64_t first_service_us, bool healthy_after, bool interrupted)
-        {
-            if (interrupted || !healthy_after || earliest_start <= 0 || latest_start < earliest_start ||
-                listening_us <= 0 || latest_start > std::numeric_limits<int64_t>::max() - listening_us)
-                return Result::CouldNotRun;
-            if (first_service_us == 0 || first_service_us >= latest_start + listening_us)
-                return Result::Pass;
-            if (first_service_us < earliest_start)
-                return Result::CouldNotRun;
-            return first_service_us < earliest_start + listening_us ? Result::Fail : Result::CouldNotRun;
-        }
-
         struct ForeignSchedule
         {
             SelectionMode mode;
@@ -673,8 +659,11 @@ namespace ptp_tester
             if (requires_suppression_opt_in(test) || requires_operator(test))
             {
                 if (const char *issue = policy_error(config.policy))
-                    return issue;
-                if (config.domain != config.policy.domain)
+                {
+                    if (test != Test::ServiceToggle)
+                        return issue;
+                }
+                else if (config.domain != config.policy.domain)
                     return "selected PTP domain contradicts DUT policy";
             }
             if (test == Test::RankingPrecedence && config.policy.selection != SelectionMode::Ranked)
@@ -685,8 +674,7 @@ namespace ptp_tester
             if (test == Test::MultipleMasters && config.policy.capacity < 2)
                 return "overlapping qualified masters require DUT foreign-master capacity of at least two";
             if ((is_standby_recovery(test) || test == Test::ForeignCapacity || test == Test::SelectionNtpLoad ||
-                 test == Test::SelectionNtpPolicyLoad ||
-                 test == Test::StartupListening) &&
+                 test == Test::SelectionNtpPolicyLoad) &&
                 config.policy.selection != SelectionMode::Ranked)
                 return "this standby/capacity scenario requires ranked DUT selection; legacy global suppression has no equivalent qualification contract";
             if ((test >= Test::SignedMessages && test <= Test::AuthenticationBeforeSelection) ||
@@ -1023,6 +1011,25 @@ namespace ptp_tester
             if (result == ParseResult::Valid && config.policy.authentication == AuthenticationMode::Disabled && message.authenticated)
                 return ParseResult::AuthenticationInvalid;
             return result;
+        }
+
+        const char *configure_observed_auth(const Packet &packet, const Config &config, Authenticator &auth)
+        {
+            if (auth.available() || packet.length < 14 + 34 + AuthTlvSize)
+                return nullptr;
+            const uint8_t *message = packet.frame + 14;
+            const size_t length = read16(message + 2);
+            if (message[1] != 0x12 || message[4] != config.domain || length < 34 + AuthTlvSize ||
+                length > static_cast<size_t>(packet.length - 14) || length > MaxMessageSize)
+                return nullptr;
+            const uint8_t *tlv = message + length - AuthTlvSize;
+            if (read16(tlv) != 0x8009 || read16(tlv + 2) != AuthTlvSize - 4 || tlv[5] != 0)
+                return nullptr;
+            if (!configured_key(config))
+                return "signed DUT service requires the target profile's PTP L2 key ID and value";
+            if (!auth.initialize(config.key_id, config.key_value, tlv[4]))
+                return "PTP L2 key import failed; verify the target profile's PTP L2 key configuration";
+            return nullptr;
         }
 
         bool has_required_rx_timestamp(const Message &message, const Packet &packet)
@@ -2174,7 +2181,7 @@ namespace ptp_tester
         uint64_t s_request_nonce = 0;
         CleanupLease s_foreign_cleanup{};
         RotationRestoreLease s_rotation_restore{};
-        RotationRestoreLease s_startup_restore{};
+        RotationRestoreLease s_service_toggle_restore{};
         RotationRestoreLease s_timing_restore{};
 
         void ethernet_event(void *, esp_event_base_t, int32_t event_id, void *data)
@@ -2398,6 +2405,7 @@ namespace ptp_tester
             int64_t start_us = esp_timer_get_time();
             Message master{};
             ServiceAuthentication service_authentication{};
+            bool discover_service_spp = false;
             bool interrupted = false;
             bool protocol_fault = false;
             const char *reason = "completed";
@@ -2435,17 +2443,21 @@ namespace ptp_tester
                 start_us = esp_timer_get_time();
             }
 
-            bool pull(Packet &packet, int64_t deadline_us)
+            bool pull(Packet &packet, int64_t deadline_us, bool wait = true)
             {
-                while (healthy() && esp_timer_get_time() < deadline_us)
+                while (healthy() && (!wait || esp_timer_get_time() < deadline_us))
                 {
                     if (have_deferred)
                     {
                         packet = deferred;
                         have_deferred = false;
                     }
-                    else if (xQueueReceive(s_queue, &packet, std::max<TickType_t>(1, pdMS_TO_TICKS(10))) != pdTRUE)
+                    else if (xQueueReceive(s_queue, &packet, wait ? std::max<TickType_t>(1, pdMS_TO_TICKS(10)) : 0) != pdTRUE)
+                    {
+                        if (!wait)
+                            return false;
                         continue;
+                    }
                     if (packet.generation != generation || packet.received_us < start_us || packet.length < 14 ||
                         std::memcmp(packet.frame + 6, config.target_mac, 6) != 0)
                         continue;
@@ -2468,6 +2480,13 @@ namespace ptp_tester
                     reason = "target emitted unsupported VLAN/oversized PTP";
                     return false;
                 }
+                if (discover_service_spp)
+                    if (const char *issue = configure_observed_auth(packet, config, auth))
+                    {
+                        interrupted = true;
+                        reason = issue;
+                        return false;
+                    }
                 const ParseResult parsed = parse_config_message(packet, config, auth, message);
                 if (parsed == ParseResult::Ignore)
                     return false;
@@ -2481,7 +2500,7 @@ namespace ptp_tester
                 }
                 if (parsed == ParseResult::AuthenticationInvalid)
                 {
-                    if (!signed_policy(config))
+                    if (!signed_policy(config) && !discover_service_spp)
                     {
                         interrupted = true;
                         reason = "target emitted an invalid authentication TLV while DUT policy declares unsigned PTP service; verify the DUT firmware and configured policy match";
@@ -2642,7 +2661,7 @@ namespace ptp_tester
                 write16(identity + 8, port);
                 uint8_t frame[60];
                 const uint16_t sequence = ++s_sequence;
-                make_delay_request(frame, s_local_mac, identity, config.domain, 0, sequence);
+                make_delay_request(frame, s_local_mac, identity, config.domain, master.minor_version, sequence);
                 Timestamp transmit{};
                 const int64_t sent_us = esp_timer_get_time();
                 if (!send(frame, sizeof(frame), &transmit))
@@ -2660,17 +2679,6 @@ namespace ptp_tester
                 return false;
             }
         };
-
-        bool verify_startup_restore(Session &session, Evidence &evidence)
-        {
-            session.rebase();
-            if (!session.learn(session.config.recovery_ms) || !session.control())
-                return false;
-            s_startup_restore.completed(true);
-            evidence.add("Previously interrupted startup fixture independently confirmed by fresh healthy PTP service. ");
-            session.rebase();
-            return true;
-        }
 
         Result observe(Session &session, Evidence &evidence, bool notify_observation = false)
         {
@@ -2981,7 +2989,8 @@ namespace ptp_tester
         };
 
         bool service_window(Session &session, int64_t deadline, int64_t silence_after,
-                            bool require_activity, ForeignStream *foreign = nullptr, bool require_announce = true)
+                            bool require_activity, ForeignStream *foreign = nullptr, bool require_announce = true,
+                            bool verify_quiet_coverage = false)
         {
             if (esp_timer_get_time() >= deadline)
             {
@@ -2993,44 +3002,51 @@ namespace ptp_tester
             bool paired = false;
             bool delay = false;
             bool outstanding = false;
-            int64_t next_probe = esp_timer_get_time();
+            bool covered_probe = false;
+            const int64_t response_us = static_cast<int64_t>(session.config.response_window_ms) * 1000;
+            int64_t next_probe = verify_quiet_coverage ? std::max(esp_timer_get_time(), silence_after) : esp_timer_get_time();
             std::array<Pair, 4> pairs{};
             uint16_t sequence = 0;
             uint8_t identity[10] = {};
             int64_t sent_us = 0;
             Packet packet{};
             Message message{};
-            while (session.healthy() && esp_timer_get_time() < deadline)
+            while (session.healthy())
             {
                 const int64_t now_us = esp_timer_get_time();
-                if (foreign != nullptr && now_us >= foreign->next_us)
+                if (now_us >= deadline)
                 {
-                    if (!foreign->send(session, foreign->duplicate_refresh))
+                    if (!verify_quiet_coverage || !session.pull(packet, deadline, false))
+                        break;
+                }
+                else
+                {
+                    if (foreign != nullptr && now_us >= foreign->next_us && !foreign->send(session, foreign->duplicate_refresh))
                         return false;
-                }
-                if (require_activity && outstanding &&
-                    now_us - sent_us >= static_cast<int64_t>(session.config.response_window_ms) * 1000)
-                {
-                    session.reason = "healthy service continuity lost: periodic Delay control expired";
-                    return false;
-                }
-                if (now_us >= next_probe && (!require_activity || (!outstanding &&
-                                                                   deadline - now_us > static_cast<int64_t>(session.config.response_window_ms) * 1000)))
-                {
-                    uint8_t frame[60];
-                    session.requester(identity);
-                    sequence = ++s_sequence;
-                    make_delay_request(frame, s_local_mac, identity, session.config.domain, 0, sequence);
-                    sent_us = now_us;
-                    Timestamp transmit{};
-                    if (!session.send(frame, sizeof(frame), &transmit))
+                    if (require_activity && outstanding && now_us - sent_us >= response_us)
+                    {
+                        session.reason = "healthy service continuity lost: periodic Delay control expired";
                         return false;
-                    outstanding = true;
-                    next_probe = now_us + static_cast<int64_t>(std::max(session.config.request_interval_ms,
-                                                                        session.config.response_window_ms)) *
-                                              1000;
+                    }
+                    if (now_us >= next_probe && (!require_activity || !outstanding) &&
+                        (!(require_activity || verify_quiet_coverage) || deadline - now_us > response_us))
+                    {
+                        uint8_t frame[60];
+                        session.requester(identity);
+                        sequence = ++s_sequence;
+                        make_delay_request(frame, s_local_mac, identity, session.config.domain, session.master.minor_version, sequence);
+                        sent_us = now_us;
+                        Timestamp transmit{};
+                        if (!session.send(frame, sizeof(frame), &transmit))
+                            return false;
+                        covered_probe = covered_probe || deadline - esp_timer_get_time() >= response_us;
+                        outstanding = true;
+                        next_probe = now_us + std::max(static_cast<int64_t>(session.config.request_interval_ms) * 1000, response_us);
+                    }
+                    if (!session.pull(packet, std::min(deadline, now_us + 20000)))
+                        continue;
                 }
-                if (!session.pull(packet, std::min(deadline, now_us + 20000)))
+                if (verify_quiet_coverage && packet.received_us < silence_after)
                     continue;
                 if (!session.decode(packet, message))
                 {
@@ -3038,7 +3054,7 @@ namespace ptp_tester
                         return false;
                     continue;
                 }
-                const bool matched_delay = outstanding && in_window(packet.received_us, sent_us, sent_us + static_cast<int64_t>(session.config.response_window_ms) * 1000) &&
+                const bool matched_delay = outstanding && in_window(packet.received_us, sent_us, sent_us + response_us) &&
                                            match_delay_response(message, session.master.source, session.master.minor_version, sequence, identity);
                 if (matched_delay)
                     outstanding = false;
@@ -3055,6 +3071,12 @@ namespace ptp_tester
                     paired = match_pair(pairs, message, packet, completed) || paired;
                 }
                 delay = delay || matched_delay;
+            }
+            if (verify_quiet_coverage && !covered_probe && session.healthy())
+            {
+                session.interrupted = true;
+                session.reason = "no Delay_Req had a complete response window during the disabled phase";
+                return false;
             }
             if (require_activity && ((require_announce && (!announce || !paired)) || !delay || outstanding))
             {
@@ -3074,7 +3096,7 @@ namespace ptp_tester
                    static_cast<int64_t>(config.response_window_ms + config.processing_allowance_ms) * 1000;
         }
 
-        bool recover_foreign(Session &session, Evidence &evidence, int64_t deadline)
+        bool recover_foreign(Session &session, Evidence &evidence, int64_t deadline, int64_t observation_us = 0)
         {
             session.rebase();
             session.first_activity_us = 0;
@@ -3084,7 +3106,8 @@ namespace ptp_tester
                 evidence.add("Healthy recovery unavailable: %s. ", session.reason);
                 return false;
             }
-            const bool healthy = service_window(session, std::min(deadline, esp_timer_get_time() + healthy_window_us(session.config)), 0, true);
+            const int64_t window = observation_us > 0 ? observation_us : healthy_window_us(session.config);
+            const bool healthy = service_window(session, std::min(deadline, esp_timer_get_time() + window), 0, true);
             evidence.add("Recovered fresh Announce+two-step+matching Delay=%u; first/last activity=%lld/%lld us. ",
                          healthy, static_cast<long long>(session.first_activity_us),
                          static_cast<long long>(session.last_activity_us));
@@ -4902,135 +4925,83 @@ namespace ptp_tester
             return result;
         }
 
-        struct StartupMonitor
+        bool verify_service_toggle_restore(Session &session, Evidence &evidence)
         {
-            Session &session;
-            bool armed = false;
-            int64_t lower_bound_us = 0;
-            int64_t last_poll_us = 0;
-            int64_t next_probe_us = 0;
-            int64_t first_service_us = 0;
-            uint32_t service_packets = 0;
-
-            static bool assist_poll(void *context)
+            session.rebase();
+            if (!session.learn(session.config.recovery_ms) || !session.control() || !session.healthy())
             {
-                return static_cast<StartupMonitor *>(context)->poll();
+                evidence.add("PTP L2 restoration lacks a fresh Announce or valid Delay_Resp: %s. ", session.reason);
+                return false;
             }
+            s_service_toggle_restore.completed(true);
+            session.rebase();
+            evidence.add("PTP L2 service restored and independently checked. ");
+            return true;
+        }
 
-            bool poll()
-            {
-                if (!session.healthy())
-                    return false;
-                const int64_t now = esp_timer_get_time();
-                if (armed && last_poll_us != 0 &&
-                    (now < last_poll_us || now - last_poll_us > StandbyPollBudgetUs))
-                {
-                    session.interrupted = true;
-                    session.reason = "tester missed the continuous startup observation budget";
-                    return false;
-                }
-                last_poll_us = now;
-                if (now >= next_probe_us)
-                {
-                    uint8_t identity[10];
-                    uint8_t frame[60];
-                    session.requester(identity);
-                    make_delay_request(frame, s_local_mac, identity, session.config.domain, 0, ++s_sequence);
-                    Timestamp transmit{};
-                    if (!session.send(frame, sizeof(frame), &transmit))
-                        return false;
-                    next_probe_us = esp_timer_get_time() +
-                                    static_cast<int64_t>(std::max(session.config.request_interval_ms,
-                                                                  session.config.response_window_ms)) *
-                                        1000;
-                }
-                Packet packet{};
-                const int64_t deadline = esp_timer_get_time() + 20000;
-                while (session.pull(packet, deadline))
-                {
-                    Message message{};
-                    if (!session.decode(packet, message))
-                    {
-                        if (session.interrupted || session.protocol_fault)
-                            return false;
-                        continue;
-                    }
-                    if (armed && packet.received_us >= lower_bound_us &&
-                        (message.type == 11 || message.type == 0 || message.type == 8 || message.type == 9))
-                    {
-                        ++service_packets;
-                        if (first_service_us == 0)
-                            first_service_us = packet.received_us;
-                    }
-                }
-                return session.healthy();
-            }
-
-            bool wait_until(int64_t deadline)
-            {
-                while (session.healthy() && esp_timer_get_time() < deadline)
-                {
-                    if (!poll())
-                        return false;
-                    vTaskDelay(std::max<TickType_t>(1, pdMS_TO_TICKS(10)));
-                }
-                return session.healthy();
-            }
-        };
-
-        Result startup_listening(Session &session, Evidence &evidence)
+        Result l2_service_toggle(Session &session, Evidence &evidence)
         {
-            if (!service_window(session, esp_timer_get_time() + healthy_window_us(session.config), 0, true) ||
-                !session.control())
+            int64_t window_us = healthy_window_us(session.config);
+            if (session.discover_service_spp)
             {
-                evidence.add("Healthy pre-startup controls unavailable; worker was not stopped. ");
+                int64_t announce_us = 0;
+                if (!interval_us(session.master.log_interval, announce_us))
+                {
+                    evidence.add("The observed Announce interval is outside the supported range; PTP L2 was not toggled. ");
+                    return Result::CouldNotRun;
+                }
+                window_us = std::max(static_cast<int64_t>(session.config.timeout_ms) * 1000,
+                                     announce_us * 2 + static_cast<int64_t>(session.config.response_window_ms +
+                                                                           session.config.processing_allowance_ms) * 1000);
+                evidence.add("No validated source policy; using the selected domain, wire authentication and observed Announce interval. ");
+            }
+            if (!service_window(session, esp_timer_get_time() + window_us, 0, true) || !session.control())
+            {
+                evidence.add("Healthy baseline unavailable; PTP L2 was not toggled: %s. ", session.reason);
                 return Result::CouldNotRun;
             }
-            int64_t announce = 0;
-            if (!interval_us(session.config.policy.log_announce_interval, announce))
-                return Result::CouldNotRun;
-            const int64_t listening = 2 * announce;
-            StartupMonitor monitor{session};
-            s_startup_restore.begin(session.config);
-            if (!session.config.assist(Test::StartupListening, false, session.stop, session.config.context,
-                                       StartupMonitor::assist_poll, &monitor))
+            evidence.add("PTP L2 baseline: fresh Announce, two-step Sync and valid Delay_Resp. Re-enable is verified on the wire, not timed from the WebUI action. ");
+            s_service_toggle_restore.begin(session.config);
+            s_active.store(false);
+            const bool disabled = session.config.assist(Test::ServiceToggle, false, session.stop, session.config.context, nullptr, nullptr);
+            s_active.store(true);
+            if (!disabled)
             {
-                evidence.add("Stopped, timing-qualified worker not confirmed; restore the DUT manually if changed. ");
+                evidence.add("Disable action not confirmed; re-enable PTP L2 manually if changed. ");
                 return Result::CouldNotRun;
             }
-            session.progress("Worker stopped: draining possible in-flight service before the start reference");
-            if (!monitor.wait_until(esp_timer_get_time() +
-                                    static_cast<int64_t>(session.config.processing_allowance_ms) * 1000))
-                return Result::CouldNotRun;
-            monitor.lower_bound_us = esp_timer_get_time();
-            monitor.last_poll_us = 0;
-            monitor.armed = true;
-            if (!session.config.assist(Test::StartupListening, true, session.stop, session.config.context,
-                                       StartupMonitor::assist_poll, &monitor))
+            if (!session.healthy())
             {
-                evidence.add("Instrumented worker start and qualified timing were not confirmed; restore the DUT manually. ");
+                evidence.add("Tester observation interrupted; re-enable PTP L2 manually. ");
                 return Result::CouldNotRun;
             }
-            const int64_t upper_bound = esp_timer_get_time();
-            session.progress("Observing through the latest possible two-Announce startup-listening boundary");
-            if (!monitor.wait_until(upper_bound + listening))
+            session.rebase();
+            session.progress("Checking PTP L2 silence while disabled");
+            const int64_t quiet_after = esp_timer_get_time() + static_cast<int64_t>(session.config.processing_allowance_ms) * 1000;
+            const bool quiet = service_window(session, quiet_after + window_us, quiet_after, false, nullptr, true, true);
+            const bool observed = session.healthy() && !session.interrupted;
+            evidence.add("PTP L2 disabled phase (%.3f s after processing allowance): %s. ",
+                         static_cast<double>(window_us) / 1000000,
+                         quiet ? "no service observed, including after fresh Delay_Req probes" : session.reason);
+            s_active.store(false);
+            const bool enabled = session.config.assist(Test::ServiceToggle, true, session.stop, session.config.context, nullptr, nullptr);
+            s_active.store(true);
+            if (!enabled || !observed || !session.healthy())
             {
-                evidence.add("Continuous startup observation interrupted: %s. ", session.reason);
+                evidence.add("Verification incomplete; ensure PTP L2 is enabled in the DUT WebUI. ");
                 return Result::CouldNotRun;
             }
-            const bool recovered = recover_foreign(session, evidence, esp_timer_get_time() + static_cast<int64_t>(session.config.recovery_ms) * 1000 + healthy_window_us(session.config));
-            s_startup_restore.completed(recovered);
-            const Result result = classify_startup_reference(monitor.lower_bound_us, upper_bound, listening,
-                                                             monitor.first_service_us, recovered, session.interrupted || session.stop.load());
-            evidence.add("Operator-instrumented worker-start bounds=[%lld,%lld] us; listening=%lld us; "
-                         "first observed service=%lld us; service packets=%lu; healthy post-control=%u. "
-                         "The acknowledgement is an upper bound, not an exact worker timestamp; activity in the "
-                         "uncertainty interval is inconclusive. Timing qualification at reset requires the operator's "
-                         "independent instrumented evidence. ",
-                         static_cast<long long>(monitor.lower_bound_us), static_cast<long long>(upper_bound),
-                         static_cast<long long>(listening), static_cast<long long>(monitor.first_service_us),
-                         static_cast<unsigned long>(monitor.service_packets), recovered);
-            return result;
+            session.progress("Checking PTP L2 recovery after re-enable");
+            session.protocol_fault = false;
+            const int64_t recovery_deadline = esp_timer_get_time() +
+                                              static_cast<int64_t>(session.config.recovery_ms) * 1000 + window_us;
+            const bool recovered = recover_foreign(session, evidence, recovery_deadline, window_us);
+            if (session.interrupted || !session.healthy())
+                return Result::CouldNotRun;
+            s_service_toggle_restore.completed(recovered);
+            if (!recovered)
+                evidence.add("Verify PTP L2 is enabled in the DUT WebUI before running other PTP L2 tests. ");
+            return quiet && recovered ? Result::Pass : Result::Fail;
         }
 
         struct StandbyMonitor
@@ -5867,9 +5838,10 @@ namespace ptp_tester
                 (!config.isolated_link || !config.suppression_enabled ||
                  config.policy.foreign_timeout_ms < 1000 || config.policy.foreign_timeout_ms > 120000))
                 return unavailable("foreign-candidate scenarios require opt-in, isolated link with no other master, and validated bounded DUT policy");
-            if (assisted && (!config.isolated_link || !config.assisted_enabled || config.assist == nullptr ||
-                             config.withdrawal_ms == 0 || config.withdrawal_ms > 120000))
-                return unavailable("assisted phases require opt-in, isolated link, fixture/operator callback, and verified DUT qualification limits");
+            if (assisted && (!config.isolated_link || !config.assisted_enabled || config.assist == nullptr))
+                return unavailable("assisted phases require opt-in, an isolated link, and a fixture/operator callback");
+            if (assisted && test != Test::ServiceToggle && (config.withdrawal_ms == 0 || config.withdrawal_ms > 120000))
+                return unavailable("assisted recovery requires verified DUT qualification limits");
             if (test == Test::PtpOnly && (config.timeserver_mode != FirmwareMode::PtpOnly || !config.no_ip_confirmed))
                 return unavailable("operator must identify PTP-only DUT with qualified GNSS/PPS and no usable IPv4/IPv6 (not UDP silence discovery)");
             if (involves_ntp(test) && (!config.combined_enabled || !config.isolated_link ||
@@ -5884,7 +5856,8 @@ namespace ptp_tester
             if (std::memcmp(config.target_mac, s_local_mac, 6) == 0)
                 return unavailable("target is tester MAC");
             Session session{config, stop};
-            if (signed_policy(config) && configured_key(config) &&
+            session.discover_service_spp = test == Test::ServiceToggle && policy_error(config.policy) != nullptr;
+            if (!session.discover_service_spp && signed_policy(config) && configured_key(config) &&
                 !session.auth.initialize(config.key_id, config.key_value, config.policy.spp))
                 return unavailable("PTP key import/crypto initialization failed; keys must be nonzero-ID, exactly 32 alphanumeric characters");
             session.rebase();
@@ -5913,22 +5886,20 @@ namespace ptp_tester
                 evidence.add("Previously interrupted rotation fixture restored and independently checked. ");
                 session.rebase();
             }
-            if (s_startup_restore.pending)
+            if (s_service_toggle_restore.pending)
             {
-                if (!s_startup_restore.matches(config))
-                    return unavailable("previous startup fixture is not restored; select the same target and rerun startup listening to verify worker recovery before dependent PTP tests");
-                if (test == Test::StartupListening)
+                if (!s_service_toggle_restore.matches(config))
+                    return unavailable("previous PTP L2 toggle was not restored; select the same target and rerun PTP L2 disable and re-enable");
+                if (test == Test::ServiceToggle)
                 {
                     s_active.store(false);
-                    const bool confirmed = config.assist(Test::StartupRestore, true, stop, config.context, nullptr, nullptr);
+                    const bool confirmed = config.assist(Test::ServiceToggleRestore, true, stop, config.context, nullptr, nullptr);
                     s_active.store(true);
                     if (!confirmed || !session.healthy())
-                        return unavailable("previously stopped PTP worker restoration was not confirmed");
-                    if (!verify_startup_restore(session, evidence))
-                        return unavailable("restored PTP worker lacks a fresh healthy positive control");
+                        return unavailable("PTP L2 re-enable was not confirmed after the interrupted toggle");
                 }
-                else if (!verify_startup_restore(session, evidence))
-                    return unavailable("previous startup fixture has not demonstrated fresh healthy PTP service; dependent tests remain blocked");
+                if (!verify_service_toggle_restore(session, evidence))
+                    return unavailable("PTP L2 has not demonstrated fresh healthy service after the previous toggle; verify it is enabled in the DUT WebUI");
             }
             if (s_timing_restore.pending)
             {
@@ -6033,8 +6004,8 @@ namespace ptp_tester
                 result = standby_recovery(test, session, evidence);
             else if (test == Test::KeyRotation)
                 result = key_rotation(session, evidence);
-            else if (test == Test::StartupListening)
-                result = startup_listening(session, evidence);
+            else if (test == Test::ServiceToggle)
+                result = l2_service_toggle(session, evidence);
             else if (assisted)
                 result = assisted_recovery(test, session, evidence);
             else
@@ -6460,6 +6431,8 @@ namespace ptp_tester
                 return true;
             case UdpTest::SyncFollowUp:
                 return observation.pairs.pairs != 0;
+            case UdpTest::ServiceToggle:
+                return observation.announces != 0 && observation.pairs.pairs != 0 && observation.responses != 0;
             default:
                 return observation.responses != 0;
             }
@@ -6467,6 +6440,7 @@ namespace ptp_tester
 
         Result collect_udp(UdpSession &session, UdpTest test, uint32_t duration_ms, bool notify_observation)
         {
+            const bool toggle = test == UdpTest::ServiceToggle;
             const bool sustained = test == UdpTest::Sustained || test == UdpTest::Simultaneous ||
                                    test == UdpTest::CombinedLoad;
             if (sustained)
@@ -6483,7 +6457,7 @@ namespace ptp_tester
             const int64_t deadline = active_end +
                                      (sustained ? static_cast<int64_t>(session.config.response_window_ms) * 1000 : 0);
             session.pair_cutoff_us = sustained ? active_end : 0;
-            const bool send_requests = sustained || test == UdpTest::DelayExchange;
+            const bool send_requests = sustained || toggle || test == UdpTest::DelayExchange;
             while (session.healthy() && esp_timer_get_time() < deadline)
             {
                 const int64_t now = esp_timer_get_time();
@@ -6497,9 +6471,10 @@ namespace ptp_tester
                         ++observation.response_timeouts;
                         observation.outstanding = false;
                     }
-                    if (send_requests && observation.master_locked && !observation.outstanding &&
-                        now < active_end && now >= observation.next_request_us &&
-                        (sustained || observation.requests == 0))
+                    const bool needs_request = sustained || (toggle ? observation.announces != 0 && observation.responses == 0
+                                                                      : observation.requests == 0);
+                    if (send_requests && needs_request && observation.master_locked && !observation.outstanding &&
+                        now < active_end && now >= observation.next_request_us)
                         if (!session.send(channel))
                             break;
                     if (!sustained)
@@ -6527,7 +6502,8 @@ namespace ptp_tester
                     family_result = Result::CouldNotRun;
                 else
                     family_result = udp_quick_complete(test, observation) && !observation.protocol_fault &&
-                                            !observation.malformed && !observation.unsupported && !observation.response_timeouts
+                                            !observation.malformed && !observation.unsupported &&
+                                            (toggle || !observation.response_timeouts)
                                         ? Result::Pass
                                         : Result::Fail;
                 if (sustained && observation.announces == 0 && family_result == Result::Pass)
@@ -6803,6 +6779,71 @@ namespace ptp_tester
             return withdrawal_observed && recovered == Result::Pass ? Result::Pass : Result::Fail;
         }
 
+        Result udp_disabled_window(UdpSession &session)
+        {
+            if (!session.drain())
+                return Result::CouldNotRun;
+            for (size_t index = 0; index < session.count; ++index)
+                reset_udp_observation(session.channels[index], true);
+            for (size_t index = 0; index < session.count; ++index)
+                if (!session.send(session.channels[index]))
+                    return Result::CouldNotRun;
+
+            const uint32_t quiet_ms = std::max(session.config.timeout_ms, session.config.response_window_ms);
+            const int64_t deadline = esp_timer_get_time() + static_cast<int64_t>(quiet_ms) * 1000;
+            while (esp_timer_get_time() < deadline)
+                if (!session.poll(deadline))
+                    return Result::CouldNotRun;
+            if (!session.healthy())
+                return Result::CouldNotRun;
+
+            Result result = Result::Pass;
+            for (size_t index = 0; index < session.count; ++index)
+            {
+                const UdpChannel &channel = session.channels[index];
+                session.evidence.add("IPv%u after disable: selected-domain multicast datagrams=%lu during %lu ms with a fresh Delay_Req.\n",
+                                     channel.family == AF_INET ? 4U : 6U,
+                                     static_cast<unsigned long>(channel.selected_packets), static_cast<unsigned long>(quiet_ms));
+                if (channel.selected_packets != 0)
+                    result = Result::Fail;
+            }
+            return result;
+        }
+
+        Result udp_service_toggle(UdpSession &session)
+        {
+            if (session.evidence.truncated || !session.healthy())
+                return Result::CouldNotRun;
+            if (!session.config.assist(Test::ServiceToggle, false, session.stop, session.config.context, nullptr, nullptr))
+            {
+                session.evidence.add("PTP L3 UDP disable was not acknowledged; re-enable it manually if changed.\n");
+                return Result::CouldNotRun;
+            }
+            session.progress("PTP L3 UDP: checking for traffic after disable acknowledgement");
+            const Result disabled = udp_disabled_window(session);
+            if (disabled == Result::CouldNotRun)
+                session.evidence.add("Could not complete the disabled-service observation.\n");
+
+            if (session.stop.load() ||
+                !session.config.assist(Test::ServiceToggle, true, session.stop, session.config.context, nullptr, nullptr))
+            {
+                session.evidence.add("PTP L3 UDP re-enable was not acknowledged; re-enable it manually if changed.\n");
+                return Result::CouldNotRun;
+            }
+            if (!session.drain())
+                return Result::CouldNotRun;
+            for (size_t index = 0; index < session.count; ++index)
+                reset_udp_observation(session.channels[index], true);
+            session.progress("PTP L3 UDP: checking for fresh service after re-enable acknowledgement");
+            const Result recovered = collect_udp(session, UdpTest::ServiceToggle, session.config.recovery_ms, false);
+            if (recovered != Result::Pass)
+                session.evidence.add("Fresh Announce, Sync/Follow_Up and Delay_Resp were not verified on every selected family after re-enable. "
+                                     "Verify PTP L3 UDP is enabled in the DUT WebUI before running other PTP L3 tests.\n");
+            if (disabled == Result::CouldNotRun || recovered == Result::CouldNotRun)
+                return Result::CouldNotRun;
+            return disabled == Result::Pass ? recovered : Result::Fail;
+        }
+
         Result run_udp_test(UdpTest test, const UdpConfig &config, const std::atomic<bool> &stop,
                             char *output, size_t output_size)
         {
@@ -6813,7 +6854,7 @@ namespace ptp_tester
             }
             output[0] = '\0';
             Evidence evidence{output, output_size};
-            if (test > UdpTest::ExtendedGnssLoss || config.netif == nullptr || config.link_up == nullptr ||
+            if (test > UdpTest::ServiceToggle || config.netif == nullptr || config.link_up == nullptr ||
                 config.link_generation == nullptr || (!config.ipv4 && !config.ipv6) ||
                 (config.ipv4 && (config.ipv4_target == nullptr || config.ipv4_target[0] == '\0')) ||
                 (config.ipv6 && (config.ipv6_target == nullptr || config.ipv6_target[0] == '\0')) ||
@@ -6835,6 +6876,12 @@ namespace ptp_tester
             if (test == UdpTest::CombinedLoad && !config.observation)
             {
                 evidence.add("Combined-load observation callback is unavailable.\n");
+                return Result::CouldNotRun;
+            }
+            const bool toggle = test == UdpTest::ServiceToggle;
+            if (toggle && !config.assist)
+            {
+                evidence.add("PTP L3 UDP service toggle requires an operator callback.\n");
                 return Result::CouldNotRun;
             }
             if ((test == UdpTest::ExtendedGnssLoss || test == UdpTest::PpsRecovery) &&
@@ -6866,10 +6913,12 @@ namespace ptp_tester
             session->progress("PTP L3 UDP: observing selected multicast master");
             const bool quick = test == UdpTest::Announce || test == UdpTest::TimeProperties ||
                                test == UdpTest::SyncFollowUp || test == UdpTest::DelayExchange;
-            Result result = collect_udp(*session, quick ? test : UdpTest::DelayExchange, config.timeout_ms, false);
+            Result result = collect_udp(*session, quick || toggle ? test : UdpTest::DelayExchange, config.timeout_ms, false);
             if (!quick && result == Result::Pass)
             {
-                if (test == UdpTest::NegativeDelay)
+                if (toggle)
+                    result = udp_service_toggle(*session);
+                else if (test == UdpTest::NegativeDelay)
                     result = udp_negative(*session);
                 else if (test == UdpTest::TimeConsistency || test == UdpTest::CrossTimeConsistency)
                     result = udp_time_consistency(*session, test == UdpTest::CrossTimeConsistency);
@@ -7711,8 +7760,8 @@ namespace ptp_tester
         RunGuard guard;
         if (s_rotation_restore.pending)
             return finish(Result::CouldNotRun, "Previous staged key fixture is not restored; rerun the rotation test for restoration verification.");
-        if (s_startup_restore.pending)
-            return finish(Result::CouldNotRun, "Previous startup fixture is not restored; rerun startup listening for worker recovery verification.");
+        if (s_service_toggle_restore.pending)
+            return finish(Result::CouldNotRun, "Previous PTP L2 toggle was not restored; rerun PTP L2 disable and re-enable for recovery verification.");
         if (s_timing_restore.pending)
         {
             char message[128];

@@ -1830,7 +1830,7 @@ namespace
         config.key_value = "abcdefghijklmnopqrstuvwxyz123456";
         config.policy.selection = SelectionMode::Legacy;
         for (Test test : {Test::ForeignCapacity, Test::SelectionNtpLoad, Test::StandbyPpsRecovery,
-                          Test::StandbyLinkRecovery, Test::StandbyRestartRecovery, Test::StartupListening,
+                          Test::StandbyLinkRecovery, Test::StandbyRestartRecovery,
                           Test::StandbyExpiryUnqualified, Test::SelectionNtpHoldover, Test::SelectionNtpPolicyLoad})
             check(policy_prerequisite(test, config) != nullptr,
                   "ranked-only capacity, load and standby scenarios do not guess legacy behavior");
@@ -1853,8 +1853,8 @@ namespace
                   compatible_with_timeserver_mode(Test::SelectionNtpPolicyLoad, FirmwareMode::Combined) &&
                   !compatible_with_timeserver_mode(Test::SelectionNtpPolicyLoad, FirmwareMode::PtpOnly),
               "selection-aware NTP key-policy probes require bounded combined load and foreign-master opt-in");
-        check(requires_operator(Test::StartupListening) && !requires_suppression_opt_in(Test::StartupListening),
-              "instrumented startup requires operator confirmation but does not inject a foreign candidate");
+        check(requires_operator(Test::ServiceToggle) && !requires_suppression_opt_in(Test::ServiceToggle),
+              "PTP service toggling requires operator confirmation but does not inject a foreign candidate");
 
         Authenticator auth;
         check(auth.initialize(1, config.key_value, config.policy.spp), "fixture signer initializes");
@@ -1894,28 +1894,6 @@ namespace
         IntervalTiming timing{};
         check(!invalid_refresh_timing(config, logarithm, timing),
               "overlapping timing windows are inconclusive rather than a false pass");
-    }
-
-    void startup_reference_classification()
-    {
-        constexpr int64_t Earliest = 1000000;
-        constexpr int64_t Latest = 1400000;
-        constexpr int64_t Listening = 4000000;
-        check(classify_startup_reference(Earliest, Latest, Listening, 0, true, false) == Result::Pass,
-              "continuous silence through the latest possible listening deadline passes with healthy recovery");
-        check(classify_startup_reference(Earliest, Latest, Listening, Earliest, true, false) == Result::Fail &&
-                  classify_startup_reference(Earliest, Latest, Listening, Earliest + Listening - 1, true, false) == Result::Fail,
-              "service before the earliest possible listening deadline is definitely premature");
-        check(classify_startup_reference(Earliest, Latest, Listening, Earliest + Listening, true, false) == Result::CouldNotRun &&
-                  classify_startup_reference(Earliest, Latest, Listening, Latest + Listening - 1, true, false) == Result::CouldNotRun,
-              "service within worker-start uncertainty is inconclusive, not a false failure");
-        check(classify_startup_reference(Earliest, Latest, Listening, Latest + Listening, true, false) == Result::Pass,
-              "service at the latest possible deadline is not early");
-        check(classify_startup_reference(Earliest, Latest, Listening, 0, false, false) == Result::CouldNotRun &&
-                  classify_startup_reference(Earliest, Latest, Listening, 0, true, true) == Result::CouldNotRun &&
-                  classify_startup_reference(Latest, Earliest, Listening, 0, true, false) == Result::CouldNotRun &&
-                  classify_startup_reference(Earliest, Latest, Listening, Earliest - 1, true, false) == Result::CouldNotRun,
-              "missing post-controls, interruption and invalid reference bounds never pass");
     }
 
     void precedence_matrix_and_boundaries()
@@ -2435,7 +2413,7 @@ namespace
             Test::StandbyLinkRecovery,
             Test::StandbyRestartRecovery,
             Test::KeyRotation,
-            Test::StartupListening,
+            Test::ServiceToggle,
             Test::StandbyExpiryUnqualified,
             Test::SelectionNtpHoldover,
             Test::ExtendedGnssLoss,
@@ -3245,7 +3223,6 @@ int main()
         {"standby GNSS interaction: startup requalification, continuous polling and long-prompt lease cleanup", standby_timing_and_refresh},
         {"assisted recovery: PPS withdrawal bound and power-cycle readiness evidence", assisted_recovery_evidence},
         {"additional selection, authentication and invalid-refresh fixtures", additional_selection_and_authentication_fixtures},
-        {"instrumented startup reference bounds and inconclusive timing", startup_reference_classification},
         {"ranking precedence: exact twelve-case wire matrix, field limits and reference DUT coverage", precedence_matrix_and_boundaries},
         {"legacy/ranked phase timing, source counters and final fresh expiry", foreign_phase_scheduling},
         {"sequence policy: exact signed/unsigned fixtures, qualification, rejected refresh and rollover timing", sequence_policy_fixtures_and_timing},

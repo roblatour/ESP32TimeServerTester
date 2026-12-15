@@ -1,4 +1,4 @@
-// ESP32TimeServerTester v2.1
+// ESP32TimeServerTester v2.2
 // Copyright Rob Latour, 2026
 // License: MIT
 // Website: https://github.com/roblatour/ESP32TimeServerTester

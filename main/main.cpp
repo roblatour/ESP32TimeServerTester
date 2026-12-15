@@ -70,9 +70,9 @@ namespace
     constexpr uint32_t DefaultNtpHoldoverSeconds = 180;
     constexpr uint32_t DefaultPtpHoldoverSeconds = 180;
     constexpr size_t TargetOptionsBufferSize = 22000;
-    constexpr size_t NtpTestCount = 30;
+    constexpr size_t NtpTestCount = 31;
     constexpr size_t PtpL2TestCount = static_cast<size_t>(ptp_tester::Test::Count);
-    constexpr size_t PtpUdpTestCount = 38;
+    constexpr size_t PtpUdpTestCount = 39;
     constexpr size_t TestCount = NtpTestCount + PtpL2TestCount + PtpUdpTestCount;
     constexpr size_t PageBufferSize = 56000;
     constexpr size_t StatusResponseBufferSize = 4096;
@@ -149,6 +149,7 @@ namespace
             NtpQueryRestriction,
             NtpEchoSize,
             NtpExtendedGnssLoss,
+            NtpServiceToggle,
             PtpAnnounce,
             PtpSync,
             PtpDelay,
@@ -185,7 +186,7 @@ namespace
             PtpStandbyLinkRecovery,
             PtpStandbyRestartRecovery,
             PtpKeyRotation,
-            PtpStartupListening,
+            PtpServiceToggle,
             PtpStandbyExpiryUnqualified,
             PtpSelectionNtpHoldover,
             PtpSelectionNtpPolicyLoad,
@@ -368,7 +369,9 @@ namespace
                                                                                               : "mixed",
                       PtpDutPolicy.identity ? PtpDutPolicy.identity : "unavailable",
                       PtpDutPolicy.provenance ? PtpDutPolicy.provenance : "unavailable",
-                      issue ? issue : "Source configuration only, not runtime attestation.");
+                      issue                  ? issue
+                      : PtpUseOperatorPolicy ? "Operator-configured policy; verify against the DUT."
+                                             : "Compiled defaults only, not runtime attestation. Use the tester's operator policy override if the DUT settings differ.");
     }
 
     const char *result_details(const TestResult &result)
@@ -517,6 +520,7 @@ namespace
         case TestDefinition::Kind::PtpUnsupportedMessages:
         case TestDefinition::Kind::PtpNegativeDelay:
             return PtpNegativeTestsEnabled ? nullptr : "PtpNegativeTestsEnabled";
+        case TestDefinition::Kind::NtpServiceToggle:
         case TestDefinition::Kind::NtpExtendedGnssLoss:
         case TestDefinition::Kind::PtpExtendedGnssLoss:
             return PtpAssistedTestsEnabled ? nullptr : "PtpAssistedTestsEnabled";
@@ -540,7 +544,7 @@ namespace
         case TestDefinition::Kind::PtpPpsRecovery:
         case TestDefinition::Kind::PtpLinkRecovery:
         case TestDefinition::Kind::PtpRestartRecovery:
-        case TestDefinition::Kind::PtpStartupListening:
+        case TestDefinition::Kind::PtpServiceToggle:
             return PtpAssistedTestsEnabled ? nullptr : "PtpAssistedTestsEnabled";
         case TestDefinition::Kind::PtpStandbyRecovery:
         case TestDefinition::Kind::PtpStandbyPpsRecovery:
@@ -688,31 +692,33 @@ namespace
         {88, "IPv6 PTP L3 UDP unsupported message handling", "Send Management, Signaling and Pdelay_Req with no unintended peer response or master-state change and healthy before/after controls.", AF_INET6, PtpTestsEnabled, TestDefinition::Kind::PtpUdp, ptp_tester::UdpTest::UnsupportedMessages},
         {89, "IPv4 NTP extended indication of GNSS and PPS loss", "Disconnect GNSS UART and PPS; verify holdover dispersion and expiry to stratum 16, then restore normal stratum 1. Zero holdover means free run immediately after the 3.5-second PPS-loss timeout.", AF_INET, true, TestDefinition::Kind::NtpExtendedGnssLoss},
         {90, "IPv6 NTP extended indication of GNSS and PPS loss", "Disconnect GNSS UART and PPS; verify holdover dispersion and expiry to stratum 16, then restore normal stratum 1. Zero holdover means free run immediately after the 3.5-second PPS-loss timeout.", AF_INET6, true, TestDefinition::Kind::NtpExtendedGnssLoss},
-        {91, "PTP L2 standby with NTP holdover under load", AutomateAssistedTesting ? "With a qualified foreign master holding PTP in standby, the tester disconnects GNSS UART and PPS, confirms NTP holdover from rising root dispersion at stratum 1, verifies bounded IPv4/IPv6 NTP load, then restores and confirms NTP requalification. Requires NTP holdover of at least 40 seconds." : "With a qualified foreign master holding PTP in standby, independently confirm GNSS loss and legitimate NTP holdover, then verify bounded IPv4/IPv6 NTP load before restoring the DUT.", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpSelectionNtpHoldover},
-        {92, "PTP L2 candidate expiry while timing is unqualified", AutomateAssistedTesting ? "While a qualified foreign master holds standby, the tester disconnects GNSS UART, keeps refreshing through the DUT withdrawal limit, lets the candidate expire silently, then restores GNSS and verifies bounded recovery. Also releases an earlier unresolved timing fixture." : "While a qualified foreign master holds standby, independently confirm GNSS qualification loss without a generation reset, let the candidate expire, then verify immediate bounded recovery after requalification.", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpStandbyExpiryUnqualified},
-        {93, "PTP L2 GNSS loss and recovery", AutomateAssistedTesting ? "Verify DUT recovery after the tester disconnects and restores GNSS UART data; PPS stays connected." : "Verify that the DUT responds correctly when its GNSS reference is lost and restored. (Requires operator assistance.)", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpGnssRecovery},
-        {94, "PTP L2 PPS loss and recovery", AutomateAssistedTesting ? "Verify DUT recovery after the tester disconnects and restores PPS; GNSS UART stays connected." : "Verify that the DUT responds correctly when its PPS reference is lost and restored. (Requires operator assistance.)", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpPpsRecovery},
-        {95, "PTP L2 server link loss and recovery", AutomateAssistedTesting ? "Verify DUT recovery after the tester disconnects and restores the server-side Ethernet path; the tester link stays connected." : "Verify that the DUT recovers correctly after its server link is interrupted and restored. (Requires operator assistance.)", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpLinkRecovery},
-        {96, AutomateAssistedTesting ? "PTP L2 power-cycle recovery" : "PTP L2 restart / OTA recovery", AutomateAssistedTesting ? "Verify PTP service recovery after the tester interrupts and restores carrier-fed DUT power; no OTA update is performed." : "Verify that the DUT resumes correct PTP service after a restart or firmware update. (Requires operator assistance.)", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpRestartRecovery},
-        {97, "PTP L2 PPS recovery while standing by", AutomateAssistedTesting ? "Verify standby across tester-controlled PPS loss and restoration while a better candidate remains active." : "Verify a refreshed better candidate preserves standby across controlled PPS loss and restoration.", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpStandbyPpsRecovery},
-        {98, "PTP L2 server link recovery while standing by", AutomateAssistedTesting ? "Verify standby across tester-controlled server-link loss and restoration while fresh candidates continue during ranked startup listening." : "Verify standby across controlled server-link recovery while fresh candidates are transmitted during ranked startup listening.", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpStandbyLinkRecovery},
-        {99, AutomateAssistedTesting ? "PTP L2 power-cycle recovery while standing by" : "PTP L2 restart recovery while standing by", AutomateAssistedTesting ? "Verify standby across a tester-controlled DUT power interruption and restoration while fresh candidates continue during ranked startup listening; no OTA update is performed." : "Verify standby across a controlled DUT restart while fresh candidates are transmitted during ranked startup listening.", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpStandbyRestartRecovery},
-        {100, "PTP L2 staged key rotation and revocation", "Verify an isolated, explicitly rebuilt multi-key fixture across inbound-key acceptance, outgoing-key rotation and old-key revocation. Never use public fixture keys in production.", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpKeyRotation},
-        {101, "PTP L2 timestamp-referenced startup listening", "Bound the worker-start time using an independently instrumented qualified DUT, continuously observe startup listening, and classify ambiguous timing as inconclusive.", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpStartupListening},
-        {102, "PTP L2 service recovery while standing by", AutomateAssistedTesting ? "Verify standby through tester-controlled GNSS UART loss/restoration and healthy service after candidate expiry. (Requires ranked selection, foreign-master and assisted-test opt-ins.)" : "Verify that GNSS loss/restoration does not release standby while a better foreign master remains active, then verify healthy service after candidate expiry. (Requires ranked selection, foreign-master and assisted-test opt-ins, and operator assistance.)", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpStandbyRecovery},
-        {103, "PTP L2 extended indication of GNSS and PPS loss", "Disconnect GNSS UART and PPS; verify service through holdover, withdrawal at expiry, then healthy recovery. Zero holdover means withdrawal after the 3.5-second PPS-loss timeout.", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpExtendedGnssLoss},
-        {104, "PTP L3 UDP IPv4 GNSS loss and recovery", AutomateAssistedTesting ? "Verify IPv4 service withdrawal and recovery after tester-controlled GNSS UART loss/restoration." : "Verify IPv4 service withdrawal and recovery during an operator-controlled GNSS interruption.", AF_INET, PtpTestsEnabled, TestDefinition::Kind::PtpUdp, ptp_tester::UdpTest::GnssRecovery},
-        {105, "PTP L3 UDP IPv4 PPS loss and recovery", "Disconnect PPS while GNSS UART remains connected; allow the configured PTP L3 UDP holdover, then verify IPv4 service withdrawal and recovery.", AF_INET, PtpTestsEnabled, TestDefinition::Kind::PtpUdp, ptp_tester::UdpTest::PpsRecovery},
-        {106, "PTP L3 UDP IPv4 server link recovery", AutomateAssistedTesting ? "Verify IPv4 service withdrawal and recovery after tester-controlled server-link loss/restoration." : "Verify IPv4 service withdrawal and recovery when the operator interrupts the server-side Ethernet link.", AF_INET, PtpTestsEnabled, TestDefinition::Kind::PtpUdp, ptp_tester::UdpTest::LinkRecovery},
-        {107, AutomateAssistedTesting ? "PTP L3 UDP IPv4 power-cycle recovery" : "PTP L3 UDP IPv4 restart recovery", AutomateAssistedTesting ? "Verify IPv4 service withdrawal and recovery after tester-controlled DUT power interruption/restoration; no OTA update is performed." : "Verify IPv4 service withdrawal and recovery across an operator-controlled DUT restart.", AF_INET, PtpTestsEnabled, TestDefinition::Kind::PtpUdp, ptp_tester::UdpTest::RestartRecovery},
-        {108, "IPv4 PTP L3 UDP multicast group membership", "Cycle only the DUT Ethernet path, capture startup IGMP membership reports, send general queries and validate reports for 224.0.1.129.", AF_INET, PtpTestsEnabled, TestDefinition::Kind::PtpUdp, ptp_tester::UdpTest::Membership},
-        {109, "IPv4 PTP L3 UDP extended indication of GNSS and PPS loss", "Disconnect GNSS UART and PPS; verify service through holdover, withdrawal at expiry, then healthy recovery. Zero holdover means withdrawal after the 3.5-second PPS-loss timeout.", AF_INET, PtpTestsEnabled, TestDefinition::Kind::PtpUdp, ptp_tester::UdpTest::ExtendedGnssLoss},
-        {110, "PTP L3 UDP IPv6 GNSS loss and recovery", AutomateAssistedTesting ? "Verify IPv6 service withdrawal and recovery after tester-controlled GNSS UART loss/restoration." : "Verify IPv6 service withdrawal and recovery during an operator-controlled GNSS interruption.", AF_INET6, PtpTestsEnabled, TestDefinition::Kind::PtpUdp, ptp_tester::UdpTest::GnssRecovery},
-        {111, "PTP L3 UDP IPv6 PPS loss and recovery", "Disconnect PPS while GNSS UART remains connected; allow the configured PTP L3 UDP holdover, then verify IPv6 service withdrawal and recovery.", AF_INET6, PtpTestsEnabled, TestDefinition::Kind::PtpUdp, ptp_tester::UdpTest::PpsRecovery},
-        {112, "PTP L3 UDP IPv6 server link recovery", AutomateAssistedTesting ? "Verify IPv6 service withdrawal and recovery after tester-controlled server-link loss/restoration." : "Verify IPv6 service withdrawal and recovery when the operator interrupts the server-side Ethernet link.", AF_INET6, PtpTestsEnabled, TestDefinition::Kind::PtpUdp, ptp_tester::UdpTest::LinkRecovery},
-        {113, AutomateAssistedTesting ? "PTP L3 UDP IPv6 power-cycle recovery" : "PTP L3 UDP IPv6 restart recovery", AutomateAssistedTesting ? "Verify IPv6 service withdrawal and recovery after tester-controlled DUT power interruption/restoration; no OTA update is performed." : "Verify IPv6 service withdrawal and recovery across an operator-controlled DUT restart.", AF_INET6, PtpTestsEnabled, TestDefinition::Kind::PtpUdp, ptp_tester::UdpTest::RestartRecovery},
-        {114, "IPv6 PTP L3 UDP multicast group membership", "Cycle only the DUT Ethernet path, capture startup MLD membership reports, send general queries and validate reports for the DUT configured IPv6 PTP group.", AF_INET6, PtpTestsEnabled, TestDefinition::Kind::PtpUdp, ptp_tester::UdpTest::Membership},
-        {115, "IPv6 PTP L3 UDP extended indication of GNSS and PPS loss", "Disconnect GNSS UART and PPS; verify service through holdover, withdrawal at expiry, then healthy recovery. Zero holdover means withdrawal after the 3.5-second PPS-loss timeout.", AF_INET6, PtpTestsEnabled, TestDefinition::Kind::PtpUdp, ptp_tester::UdpTest::ExtendedGnssLoss},
+        {91, "NTP disable and re-enable", "Use the DUT WebUI to disable NTP, verify no replies on configured IP families, then re-enable it and verify recovery.", AF_UNSPEC, true, TestDefinition::Kind::NtpServiceToggle},
+        {92, "PTP L2 standby with NTP holdover under load", AutomateAssistedTesting ? "With a qualified foreign master holding PTP in standby, the tester disconnects GNSS UART and PPS, confirms NTP holdover from rising root dispersion at stratum 1, verifies bounded IPv4/IPv6 NTP load, then restores and confirms NTP requalification. Requires NTP holdover of at least 40 seconds." : "With a qualified foreign master holding PTP in standby, independently confirm GNSS loss and legitimate NTP holdover, then verify bounded IPv4/IPv6 NTP load before restoring the DUT.", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpSelectionNtpHoldover},
+        {93, "PTP L2 candidate expiry while timing is unqualified", AutomateAssistedTesting ? "While a qualified foreign master holds standby, the tester disconnects GNSS UART, keeps refreshing through the DUT withdrawal limit, lets the candidate expire silently, then restores GNSS and verifies bounded recovery. Also releases an earlier unresolved timing fixture." : "While a qualified foreign master holds standby, independently confirm GNSS qualification loss without a generation reset, let the candidate expire, then verify immediate bounded recovery after requalification.", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpStandbyExpiryUnqualified},
+        {94, "PTP L2 GNSS loss and recovery", AutomateAssistedTesting ? "Verify DUT recovery after the tester disconnects and restores GNSS UART data; PPS stays connected." : "Verify that the DUT responds correctly when its GNSS reference is lost and restored. (Requires operator assistance.)", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpGnssRecovery},
+        {95, "PTP L2 PPS loss and recovery", AutomateAssistedTesting ? "Verify DUT recovery after the tester disconnects and restores PPS; GNSS UART stays connected." : "Verify that the DUT responds correctly when the DUT loses and regains PPS. (Requires operator assistance.)", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpPpsRecovery},
+        {96, "PTP L2 server link loss and recovery", AutomateAssistedTesting ? "Verify DUT recovery after the tester disconnects and restores the server-side Ethernet path; the tester link stays connected." : "Verify that the DUT recovers correctly after its server link is interrupted and restored. (Requires operator assistance.)", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpLinkRecovery},
+        {97, AutomateAssistedTesting ? "PTP L2 power-cycle recovery" : "PTP L2 restart / OTA recovery", AutomateAssistedTesting ? "Verify PTP service recovery after the tester interrupts and restores carrier-fed DUT power; no OTA update is performed." : "Verify that the DUT resumes correct PTP service after a restart or firmware update. (Requires operator assistance.)", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpRestartRecovery},
+        {98, "PTP L2 PPS recovery while standing by", AutomateAssistedTesting ? "Verify standby across tester-controlled PPS loss and restoration while a better candidate remains active." : "Verify a refreshed better candidate preserves standby across controlled PPS loss and restoration.", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpStandbyPpsRecovery},
+        {99, "PTP L2 server link recovery while standing by", AutomateAssistedTesting ? "Verify standby across tester-controlled server-link loss and restoration while fresh candidates continue during ranked startup listening." : "Verify standby across controlled server-link recovery while fresh candidates are transmitted during ranked startup listening.", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpStandbyLinkRecovery},
+        {100, AutomateAssistedTesting ? "PTP L2 power-cycle recovery while standing by" : "PTP L2 restart recovery while standing by", AutomateAssistedTesting ? "Verify standby across a tester-controlled DUT power interruption and restoration while fresh candidates continue during ranked startup listening; no OTA update is performed." : "Verify standby across a controlled DUT restart while fresh candidates are transmitted during ranked startup listening.", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpStandbyRestartRecovery},
+        {101, "PTP L2 staged key rotation and revocation", "Verify an isolated, explicitly rebuilt multi-key fixture across inbound-key acceptance, outgoing-key rotation and old-key revocation. Never use public fixture keys in production.", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpKeyRotation},
+        {102, "PTP L2 disable and re-enable", "Use the DUT WebUI to disable PTP L2, verify withdrawal, then re-enable it and verify recovery. Does not measure startup-listening duration.", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpServiceToggle},
+        {103, "PTP L2 service recovery while standing by", AutomateAssistedTesting ? "Verify standby through tester-controlled GNSS UART loss/restoration and healthy service after candidate expiry. (Requires ranked selection, foreign-master and assisted-test opt-ins.)" : "Verify that GNSS loss/restoration does not release standby while a better foreign master remains active, then verify healthy service after candidate expiry. (Requires ranked selection, foreign-master and assisted-test opt-ins, and operator assistance.)", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpStandbyRecovery},
+        {104, "PTP L2 extended indication of GNSS and PPS loss", "Disconnect GNSS UART and PPS; verify service through holdover, withdrawal at expiry, then healthy recovery. Zero holdover means withdrawal after the 3.5-second PPS-loss timeout.", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpExtendedGnssLoss},
+        {105, "PTP L3 UDP IPv4 GNSS loss and recovery", AutomateAssistedTesting ? "Verify IPv4 service withdrawal and recovery after tester-controlled GNSS UART loss/restoration." : "Verify IPv4 service withdrawal and recovery during an operator-controlled GNSS interruption.", AF_INET, PtpTestsEnabled, TestDefinition::Kind::PtpUdp, ptp_tester::UdpTest::GnssRecovery},
+        {106, "PTP L3 UDP IPv4 PPS loss and recovery", "Disconnect PPS while GNSS UART remains connected; allow the configured PTP L3 UDP holdover, then verify IPv4 service withdrawal and recovery.", AF_INET, PtpTestsEnabled, TestDefinition::Kind::PtpUdp, ptp_tester::UdpTest::PpsRecovery},
+        {107, "PTP L3 UDP IPv4 server link recovery", AutomateAssistedTesting ? "Verify IPv4 service withdrawal and recovery after tester-controlled server-link loss/restoration." : "Verify IPv4 service withdrawal and recovery when the operator interrupts the server-side Ethernet link.", AF_INET, PtpTestsEnabled, TestDefinition::Kind::PtpUdp, ptp_tester::UdpTest::LinkRecovery},
+        {108, AutomateAssistedTesting ? "PTP L3 UDP IPv4 power-cycle recovery" : "PTP L3 UDP IPv4 restart recovery", AutomateAssistedTesting ? "Verify IPv4 service withdrawal and recovery after tester-controlled DUT power interruption/restoration; no OTA update is performed." : "Verify IPv4 service withdrawal and recovery across an operator-controlled DUT restart.", AF_INET, PtpTestsEnabled, TestDefinition::Kind::PtpUdp, ptp_tester::UdpTest::RestartRecovery},
+        {109, "IPv4 PTP L3 UDP multicast group membership", "Cycle only the DUT Ethernet path, capture startup IGMP membership reports, send general queries and validate reports for 224.0.1.129.", AF_INET, PtpTestsEnabled, TestDefinition::Kind::PtpUdp, ptp_tester::UdpTest::Membership},
+        {110, "IPv4 PTP L3 UDP extended indication of GNSS and PPS loss", "Disconnect GNSS UART and PPS; verify service through holdover, withdrawal at expiry, then healthy recovery. Zero holdover means withdrawal after the 3.5-second PPS-loss timeout.", AF_INET, PtpTestsEnabled, TestDefinition::Kind::PtpUdp, ptp_tester::UdpTest::ExtendedGnssLoss},
+        {111, "PTP L3 UDP IPv6 GNSS loss and recovery", AutomateAssistedTesting ? "Verify IPv6 service withdrawal and recovery after tester-controlled GNSS UART loss/restoration." : "Verify IPv6 service withdrawal and recovery during an operator-controlled GNSS interruption.", AF_INET6, PtpTestsEnabled, TestDefinition::Kind::PtpUdp, ptp_tester::UdpTest::GnssRecovery},
+        {112, "PTP L3 UDP IPv6 PPS loss and recovery", "Disconnect PPS while GNSS UART remains connected; allow the configured PTP L3 UDP holdover, then verify IPv6 service withdrawal and recovery.", AF_INET6, PtpTestsEnabled, TestDefinition::Kind::PtpUdp, ptp_tester::UdpTest::PpsRecovery},
+        {113, "PTP L3 UDP IPv6 server link recovery", AutomateAssistedTesting ? "Verify IPv6 service withdrawal and recovery after tester-controlled server-link loss/restoration." : "Verify IPv6 service withdrawal and recovery when the operator interrupts the server-side Ethernet link.", AF_INET6, PtpTestsEnabled, TestDefinition::Kind::PtpUdp, ptp_tester::UdpTest::LinkRecovery},
+        {114, AutomateAssistedTesting ? "PTP L3 UDP IPv6 power-cycle recovery" : "PTP L3 UDP IPv6 restart recovery", AutomateAssistedTesting ? "Verify IPv6 service withdrawal and recovery after tester-controlled DUT power interruption/restoration; no OTA update is performed." : "Verify IPv6 service withdrawal and recovery across an operator-controlled DUT restart.", AF_INET6, PtpTestsEnabled, TestDefinition::Kind::PtpUdp, ptp_tester::UdpTest::RestartRecovery},
+        {115, "IPv6 PTP L3 UDP multicast group membership", "Cycle only the DUT Ethernet path, capture startup MLD membership reports, send general queries and validate reports for the DUT configured IPv6 PTP group.", AF_INET6, PtpTestsEnabled, TestDefinition::Kind::PtpUdp, ptp_tester::UdpTest::Membership},
+        {116, "IPv6 PTP L3 UDP extended indication of GNSS and PPS loss", "Disconnect GNSS UART and PPS; verify service through holdover, withdrawal at expiry, then healthy recovery. Zero holdover means withdrawal after the 3.5-second PPS-loss timeout.", AF_INET6, PtpTestsEnabled, TestDefinition::Kind::PtpUdp, ptp_tester::UdpTest::ExtendedGnssLoss},
+        {117, "PTP L3 UDP disable and re-enable", "Use the DUT WebUI to disable PTP L3 UDP, verify withdrawal on configured IP families, then re-enable it and verify recovery.", AF_UNSPEC, PtpTestsEnabled, TestDefinition::Kind::PtpUdp, ptp_tester::UdpTest::ServiceToggle},
     }};
 
     constexpr auto TestOrder = []()
@@ -737,7 +743,7 @@ namespace
             if (TestNumbers[TestOrder[position]] != position + 1)
                 return false;
         return true; }(), "Every test must have a unique sequential display number");
-    static_assert(TestCount == 115, "The suite contains 87 original tests and 28 additions");
+    static_assert(TestCount == 117, "The suite contains 117 tests");
 
     constexpr size_t test_index_for_number(unsigned number)
     {
@@ -793,6 +799,8 @@ namespace
     {
         if (!is_ptp_udp_test(test))
             return true;
+        if (test.udp_test == ptp_tester::UdpTest::ServiceToggle)
+            return ipv4 || ipv6;
         return test.family == AF_INET ? ipv4 : test.family == AF_INET6 ? ipv6
                                                                        : test.family == AF_UNSPEC && ipv4 && ipv6;
     }
@@ -826,6 +834,7 @@ namespace
     bool test_has_assisted_phase(const TestDefinition &test)
     {
         return test.kind == TestDefinition::Kind::NtpExtendedGnssLoss ||
+               test.kind == TestDefinition::Kind::NtpServiceToggle ||
                (is_ptp_udp_test(test) ? ptp_tester::udp_requires_operator(test.udp_test)
                                       : is_ptp_l2_test(test) && ptp_tester::requires_operator(ptp_test_id(test)));
     }
@@ -1725,10 +1734,19 @@ namespace
 
     bool test_available(const TestDefinition &test, const TargetHistoryEntry &profile)
     {
+        if (test.kind == TestDefinition::Kind::NtpServiceToggle)
+        {
+            const bool ipv4 = profile.ipv4[0] != '\0' && profile.ipv4_ntp_port != 0;
+            const bool ipv6 = profile.ipv6[0] != '\0' && profile.ipv6_ntp_port != 0;
+            return test.enabled && !disabled_ptp_setting(test) && s_ethernet_connected.load() && (ipv4 || ipv6) &&
+                   (!ipv4 || test_available(ntp_standard_definition(AF_INET), profile)) &&
+                   (!ipv6 || test_available(ntp_standard_definition(AF_INET6), profile));
+        }
         if (is_ptp_udp_test(test))
         {
-            const bool ipv4 = test.family == AF_INET || test.family == AF_UNSPEC;
-            const bool ipv6 = test.family == AF_INET6 || test.family == AF_UNSPEC;
+            const bool toggle = test.udp_test == ptp_tester::UdpTest::ServiceToggle;
+            const bool ipv4 = toggle ? profile.ptp_udp_ipv4[0] != '\0' : test.family != AF_INET6;
+            const bool ipv6 = toggle ? profile.ptp_udp_ipv6[0] != '\0' : test.family != AF_INET;
             const bool raw = test.udp_test == ptp_tester::UdpTest::HardwareTimestamps ||
                              test.udp_test == ptp_tester::UdpTest::Membership ||
                              test.udp_test == ptp_tester::UdpTest::HeaderConformance ||
@@ -2445,6 +2463,7 @@ namespace
     {
         CombinedWorker *combined = nullptr;
         bool udp = false;
+        bool ntp_toggle = false;
         int relay_gpio = -1;
         int secondary_relay_gpio = -1;
         char phases[4096] = {};
@@ -2565,6 +2584,7 @@ namespace
             }
             return true;
         }
+        char toggle_action[384];
         const char *action = nullptr;
         if (test == ptp_tester::Test::ExtendedGnssLoss)
             action = restoration
@@ -2602,12 +2622,16 @@ namespace
                          : "On the isolated test fixture only, rebuild/restart the DUT with both PTP keys still accepted and the public rotation fixture key active for outgoing messages. Keep independent NTP settings unchanged. Acknowledge after fresh GNSS/PPS qualification. Never deploy the public fixture key.";
         else if (test == ptp_tester::Test::KeyRotationRestore)
             action = "Restore the originally authorized DUT firmware and PTP key configuration, removing the public rotation fixture key. Keep the tester link connected and acknowledge after the DUT is freshly GNSS/PPS qualified.";
-        else if (test == ptp_tester::Test::StartupListening)
-            action = restoration
-                         ? "Start/reset the DUT PTP worker while its timing remains qualified. Verify the worker-start/reset and timing qualification using authorized instrumentation or device logs, then acknowledge immediately. The tester observes continuously; delayed acknowledgement may make the result inconclusive."
-                         : "Stop the DUT PTP worker using an authorized instrumented fixture while keeping the tester link and DUT timing qualified. Verify the worker is stopped before acknowledging. Do not start it again until the next prompt.";
-        else if (test == ptp_tester::Test::StartupRestore)
-            action = "Restart or restore the DUT PTP worker, keep the tester link connected, and verify fresh GNSS/PPS qualification before acknowledging. This recovery step does not claim a startup-listening timing result.";
+        else if (test == ptp_tester::Test::ServiceToggle || test == ptp_tester::Test::ServiceToggleRestore)
+        {
+            const char *service = context->ntp_toggle ? "NTP" : context->udp ? "PTP L3 UDP"
+                                                                             : "PTP L2";
+            std::snprintf(toggle_action, sizeof(toggle_action),
+                          "In the DUT WebUI, %s only %s and apply the change without restarting. Keep Ethernet and GNSS/PPS connected. Acknowledge after the setting is applied. %s",
+                          restoration ? "enable" : "disable", service,
+                          restoration ? "The tester will verify recovery." : "Leave it disabled until the next prompt; if stopping or skipping, re-enable it manually.");
+            action = toggle_action;
+        }
         else if (test == ptp_tester::Test::TimingRestore)
             action = "Restore DUT GNSS/PPS and verify fresh timing qualification while keeping the tester link connected. Acknowledge only after the DUT is ready for independent PTP recovery controls.";
         else if (restoration)
@@ -2739,13 +2763,14 @@ namespace
             reply.error = errno;
             return false;
         }
-        reply.sent_us = esp_timer_get_time();
+        const int64_t sent_us = esp_timer_get_time();
         if (send(fd, request, length, 0) != static_cast<ssize_t>(length))
         {
             reply.error = errno ? errno : EIO;
             return false;
         }
-        const int64_t deadline = reply.sent_us + static_cast<int64_t>(window_ms) * 1000;
+        reply.sent_us = sent_us;
+        const int64_t deadline = sent_us + static_cast<int64_t>(window_ms) * 1000;
         while (!s_stop_tests_requested.load() && esp_timer_get_time() < deadline)
         {
             const ssize_t received = recv(fd, reply.bytes.data(), reply.bytes.size(), 0);
@@ -3225,6 +3250,127 @@ namespace
                        expired && recovered
                    ? TestStatus::Pass
                    : TestStatus::Fail;
+    }
+
+    TestStatus run_ntp_service_toggle(const TargetHistoryEntry &profile, char *output, size_t size)
+    {
+        constexpr uint32_t ProbeWindowMs = 500;
+        constexpr unsigned ProbeCount = 3;
+        constexpr int families[] = {AF_INET, AF_INET6};
+        const bool selected[] = {profile.ipv4[0] != '\0' && profile.ipv4_ntp_port != 0,
+                                 profile.ipv6[0] != '\0' && profile.ipv6_ntp_port != 0};
+        if (!selected[0] && !selected[1])
+        {
+            std::snprintf(output, size, "Set at least one NTP address and port for the DUT.");
+            return TestStatus::CouldNotRun;
+        }
+        auto context = std::unique_ptr<PtpRunContext>(new (std::nothrow) PtpRunContext{});
+        const bool required = ptp_tester::policy_error(PtpDutPolicy) == nullptr && PtpDutPolicy.ntp_authentication_required;
+        const symmetric_key_t *const configured_key = has_test_key(profile.key) ? &profile.key : nullptr;
+        if (!context || PtpOperatorPhaseTimeoutMs == 0 || PtpRecoveryMs == 0 || (required && !configured_key))
+        {
+            std::snprintf(output, size, "NTP toggle requires operator and recovery timeouts, and the NTP key if authentication is required.");
+            return TestStatus::CouldNotRun;
+        }
+        context->ntp_toggle = true;
+        const uint32_t generation = s_tester_link_generation.load();
+        const auto connected = [&]()
+        {
+            return !s_stop_tests_requested.load() && s_ethernet_connected.load() && s_tester_link_generation.load() == generation;
+        };
+        const symmetric_key_t *keys[] = {required ? configured_key : nullptr, required ? configured_key : nullptr};
+        NtpWireReply reply{};
+        output[0] = '\0';
+        bool complete = true;
+        for (unsigned i = 0; i < 2; ++i)
+        {
+            if (!selected[i])
+                continue;
+            bool baseline = false;
+            for (unsigned attempt = 0; attempt < ProbeCount && connected(); ++attempt)
+            {
+                reply = {};
+                baseline = ntp_wire_sample(families[i], keys[i], reply, 4, 4, ProbeWindowMs);
+                if (baseline)
+                    break;
+                if (!keys[i] && configured_key)
+                    keys[i] = configured_key;
+            }
+            complete &= append_detail(output, size, "IPv%u NTP before disable: %s (error=%d).\n",
+                                      i == 0 ? 4U : 6U, baseline ? "healthy reply" : "no valid reply", reply.error);
+            if (!baseline || !complete || !connected())
+                return TestStatus::CouldNotRun;
+        }
+        const bool disabled = ptp_assist(ptp_tester::Test::ServiceToggle, false, s_stop_tests_requested, context.get(), nullptr, nullptr);
+        bool replied_while_off = false;
+        bool local_error = false;
+        unsigned probes[2] = {};
+        unsigned replies[2] = {};
+        if (disabled)
+        {
+            ptp_progress("Checking that the DUT no longer answers NTP requests", nullptr);
+            for (unsigned attempt = 0; attempt < ProbeCount && connected() && !local_error; ++attempt)
+            {
+                for (unsigned i = 0; i < 2 && connected(); ++i)
+                {
+                    if (!selected[i])
+                        continue;
+                    reply = {};
+                    const bool answered = ntp_wire_sample(families[i], keys[i], reply, 4, 4, ProbeWindowMs);
+                    ++probes[i];
+                    if (answered || reply.datagrams != 0)
+                        ++replies[i];
+                    else if (reply.sent_us == 0 || (reply.error != ETIMEDOUT && reply.error != ECONNREFUSED))
+                    {
+                        local_error = true;
+                        complete &= append_detail(output, size, "IPv%u NTP disable probe failed locally (error=%d).\n",
+                                                  i == 0 ? 4U : 6U, reply.error);
+                        break;
+                    }
+                }
+            }
+        }
+        const bool enabled = disabled && connected() &&
+                             ptp_assist(ptp_tester::Test::ServiceToggle, true, s_stop_tests_requested, context.get(), nullptr, nullptr);
+        bool recovered[2] = {!selected[0], !selected[1]};
+        if (enabled)
+        {
+            ptp_progress("Checking NTP recovery after re-enable", nullptr);
+            const int64_t deadline = esp_timer_get_time() + static_cast<int64_t>(PtpRecoveryMs) * 1000;
+            while (connected() && esp_timer_get_time() < deadline && (!recovered[0] || !recovered[1]))
+            {
+                for (unsigned i = 0; i < 2 && connected() && esp_timer_get_time() < deadline; ++i)
+                {
+                    if (recovered[i])
+                        continue;
+                    reply = {};
+                    recovered[i] = ntp_wire_sample(families[i], keys[i], reply, 4, 4, ProbeWindowMs) && reply.received_us <= deadline;
+                    if (!recovered[i] && reply.error != 0 && reply.error != ETIMEDOUT && reply.error != ECONNREFUSED && reply.error != EPROTO)
+                        local_error = true;
+                }
+                if (!recovered[0] || !recovered[1])
+                    vTaskDelay(std::max<TickType_t>(1, pdMS_TO_TICKS(250)));
+            }
+        }
+        for (unsigned i = 0; i < 2; ++i)
+        {
+            if (!selected[i])
+                continue;
+            replied_while_off |= replies[i] != 0;
+            complete &= append_detail(output, size, "IPv%u NTP while disabled: %u/%u probes received a reply; after re-enable: %s.\n",
+                                      i == 0 ? 4U : 6U, replies[i], probes[i], recovered[i] ? "healthy reply" : "no healthy reply confirmed");
+        }
+        complete &= append_detail(output, size, "Operator phase evidence:\n%s", context->phases);
+        if (!enabled || !recovered[0] || !recovered[1] || !connected())
+            complete &= append_detail(output, size, "If changed, ensure NTP is re-enabled in the DUT WebUI before running other NTP tests.\n");
+        if (context->skipped)
+            return TestStatus::Skipped;
+        if (context->action_timed_out)
+            return TestStatus::TimedOutAwaitingOperatorAction;
+        if (!complete || !enabled || context->missing_action || context->truncated || local_error || !connected() ||
+            (selected[0] && probes[0] != ProbeCount) || (selected[1] && probes[1] != ProbeCount))
+            return TestStatus::CouldNotRun;
+        return replied_while_off || !recovered[0] || !recovered[1] ? TestStatus::Fail : TestStatus::Pass;
     }
 
     struct CombinedWorker
@@ -3789,8 +3935,9 @@ namespace
         config.automated_assist = uses_relay_automation(context->relay_gpio);
         config.ipv4_target = profile.ptp_udp_ipv4;
         config.ipv6_target = profile.ptp_udp_ipv6;
-        config.ipv4 = test.family == AF_INET || test.family == AF_UNSPEC;
-        config.ipv6 = test.family == AF_INET6 || test.family == AF_UNSPEC;
+        const bool toggle = test.udp_test == ptp_tester::UdpTest::ServiceToggle;
+        config.ipv4 = toggle ? profile.ptp_udp_ipv4[0] != '\0' : test.family != AF_INET6;
+        config.ipv6 = toggle ? profile.ptp_udp_ipv6[0] != '\0' : test.family != AF_INET;
         config.domain = profile.ptp_udp_domain;
         config.timeout_ms = PtpTestTimeoutMs;
         config.observation_ms = PtpObservationMs;
@@ -3889,15 +4036,16 @@ namespace
                 return TestStatus::CouldNotRun;
             }
             const bool assisted = ptp_tester::requires_operator(ptp_test);
+            const bool toggle = ptp_test == ptp_tester::Test::ServiceToggle;
             const char *missing = nullptr;
             if (ptp_test == ptp_tester::Test::NegativeDelay && !PtpNegativeTestsEnabled)
                 missing = "Negative tests require settings opt-in.";
             if (ptp_tester::requires_suppression_opt_in(ptp_test) &&
                 (!PtpSuppressionTestEnabled || ptp_tester::policy_error(PtpDutPolicy) != nullptr || profile.ptp_domain != PtpDutPolicy.domain))
                 missing = "Foreign-candidate scenarios require settings opt-in, valid versioned DUT metadata and matching domain. Unknown policy is not guessed.";
-            if (assisted && (!PtpAssistedTestsEnabled || PtpOperatorPhaseTimeoutMs == 0 || PtpDutWithdrawalMs == 0))
-                missing = "Assisted tests require settings opt-in, bounded acknowledgement timeout and configured DUT withdrawal limit.";
-            if (assisted && ptp_tester::policy_error(PtpDutPolicy) != nullptr)
+            if (assisted && (!PtpAssistedTestsEnabled || PtpOperatorPhaseTimeoutMs == 0))
+                missing = "Assisted tests require settings opt-in and a bounded acknowledgement timeout.";
+            if (assisted && !toggle && (PtpDutWithdrawalMs == 0 || ptp_tester::policy_error(PtpDutPolicy) != nullptr))
                 missing = "Assisted recovery requires validated DUT policy metadata (including ranked listening and GNSS/PPS limits).";
             if (ptp_tester::involves_ntp(ptp_test) &&
                 (!PtpCombinedLoadEnabled || !ptp_tester::mode_has_ntp(metadata.mode) ||
@@ -4018,6 +4166,8 @@ namespace
             return run_ntp_protocol(test, profile, timestamp, timestamp_size);
         if (test.kind == TestDefinition::Kind::NtpExtendedGnssLoss)
             return run_ntp_extended_loss(test, profile, timestamp, timestamp_size);
+        if (test.kind == TestDefinition::Kind::NtpServiceToggle)
+            return run_ntp_service_toggle(profile, timestamp, timestamp_size);
         const symmetric_key_t &key = profile.key;
         if (test.kind == TestDefinition::Kind::Auth || test.kind == TestDefinition::Kind::AuthInterleaved)
             return ntp_authenticated_exchange(test.family, test.kind == TestDefinition::Kind::AuthInterleaved,

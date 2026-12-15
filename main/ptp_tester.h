@@ -57,7 +57,7 @@ namespace ptp_tester
         StandbyLinkRecovery,
         StandbyRestartRecovery,
         KeyRotation,
-        StartupListening,
+        ServiceToggle,
         StandbyExpiryUnqualified,
         SelectionNtpHoldover,
         SelectionNtpPolicyLoad,
@@ -70,7 +70,7 @@ namespace ptp_tester
         Ipv6NtpTimeConsistency,
         Count,
         TimingRestore = 251,
-        StartupRestore = 252,
+        ServiceToggleRestore = 252,
         KeyRotationReady = 253,
         KeyRotationRestore = 254
     };
@@ -132,13 +132,14 @@ namespace ptp_tester
         TimeConsistency,
         CrossTimeConsistency,
         UnsupportedMessages,
-        ExtendedGnssLoss
+        ExtendedGnssLoss,
+        ServiceToggle
     };
 
     constexpr bool udp_requires_operator(UdpTest test)
     {
         return (test >= UdpTest::GnssRecovery && test <= UdpTest::RestartRecovery) ||
-               test == UdpTest::Membership || test == UdpTest::ExtendedGnssLoss;
+               test == UdpTest::Membership || test == UdpTest::ExtendedGnssLoss || test == UdpTest::ServiceToggle;
     }
 
     constexpr bool udp_involves_ntp(UdpTest test)
@@ -217,7 +218,7 @@ namespace ptp_tester
     constexpr bool requires_operator(Test test)
     {
         return (test >= Test::GnssRecovery && test <= Test::RestartRecovery) ||
-               is_standby_recovery(test) || test == Test::KeyRotation || test == Test::StartupListening ||
+               is_standby_recovery(test) || test == Test::KeyRotation || test == Test::ServiceToggle ||
                test == Test::ExtendedGnssLoss;
     }
 

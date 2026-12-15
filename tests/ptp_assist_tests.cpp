@@ -21,9 +21,9 @@ namespace
     constexpr int AF_UNSPEC = 0;
     constexpr int AF_INET = 4;
     constexpr int AF_INET6 = 6;
-    constexpr size_t NtpTestCount = 30;
+    constexpr size_t NtpTestCount = 31;
     constexpr size_t PtpL2TestCount = static_cast<size_t>(ptp_tester::Test::Count);
-    constexpr size_t PtpUdpTestCount = 38;
+    constexpr size_t PtpUdpTestCount = 39;
     constexpr size_t TestCount = NtpTestCount + PtpL2TestCount + PtpUdpTestCount;
     constexpr bool PtpTestsEnabled = true;
 #ifdef PTP_TEST_AUTOMATION
@@ -220,6 +220,7 @@ namespace
         s_tests_running.store(true);
         s_ethernet_connected.store(true);
         s_tester_link_generation.store(1);
+        s_active_test = TestCount - 1;
         s_phase_token = 0;
         s_phase_waiting = s_phase_acknowledged = s_phase_skipped = false;
         s_phase_prompt[0] = '\0';
@@ -333,19 +334,6 @@ namespace
         {
             reset();
             PtpRunContext context{};
-            check(ptp_assist(ptp_tester::Test::StartupListening, restoration, s_stop, &context, poll, &s_poll_calls),
-                  "timestamp-referenced startup prompts accept confirmed worker states");
-            check(s_poll_calls >= 3 && s_captured_prompt.find("worker") != std::string::npos &&
-                      s_captured_prompt.find("qualified") != std::string::npos,
-                  "startup requires qualified timing and continuous tester observation");
-            check(operator_phase_timeout_ms(ptp_tester::Test::StartupListening) == PtpOperatorPhaseTimeoutMs &&
-                      s_captured_prompt.find("2 minutes") != std::string::npos,
-                  "startup fixture prompts allow two minutes");
-        }
-        for (bool restoration : {false, true})
-        {
-            reset();
-            PtpRunContext context{};
             check(ptp_assist(ptp_tester::Test::StandbyExpiryUnqualified, restoration, s_stop, &context,
                              restoration ? nullptr : poll, restoration ? nullptr : &s_poll_calls),
                   "unqualified-expiry phases require explicit operator acknowledgement");
@@ -369,17 +357,74 @@ namespace
             check(s_phase_deadline_us == 121000000 && s_captured_prompt.find("2 minutes") != std::string::npos,
                   "NTP holdover phases allow two minutes per prompt");
         }
-        for (auto phase : {ptp_tester::Test::StartupRestore, ptp_tester::Test::TimingRestore})
+        reset();
+        PtpRunContext context{};
+        check(ptp_assist(ptp_tester::Test::TimingRestore, true, s_stop, &context, nullptr, nullptr) &&
+                  s_captured_prompt.find("qualification") != std::string::npos &&
+                  s_captured_prompt.find("tester link") != std::string::npos,
+              "interrupted timing fixtures require an explicit qualified restoration acknowledgement");
+        check(s_phase_deadline_us == 121000000 && s_captured_prompt.find("2 minutes") != std::string::npos,
+              "timing restoration allows two minutes for acknowledgement");
+    }
+
+    void service_toggle_prompts()
+    {
+        struct ServiceCase
+        {
+            unsigned number;
+            const char *webui_name;
+            bool ntp;
+            bool udp;
+        };
+        const ServiceCase services[] = {{91, "NTP", true, false},
+                                        {102, "PTP L2", false, false},
+                                        {117, "PTP L3 UDP", false, true}};
+        for (const auto &service : services)
         {
             reset();
+            s_active_test = test_index_for_number(service.number);
+            check(s_active_test < TestCount, "service-toggle test has a public catalog entry");
             PtpRunContext context{};
-            check(ptp_assist(phase, true, s_stop, &context, nullptr, nullptr) &&
-                      s_captured_prompt.find("qualification") != std::string::npos &&
-                      s_captured_prompt.find("tester link") != std::string::npos,
-                  "interrupted worker and timing fixtures require an explicit qualified restoration acknowledgement");
-            check(s_phase_deadline_us == 121000000 && s_captured_prompt.find("2 minutes") != std::string::npos,
-                  "worker and timing restoration phases allow two minutes per prompt");
+            context.ntp_toggle = service.ntp;
+            context.udp = service.udp;
+            for (bool restoration : {false, true})
+            {
+                s_delay_calls = s_poll_calls = 0;
+                const int64_t deadline = s_now + 120000000;
+                check(ptp_assist(ptp_tester::Test::ServiceToggle, restoration, s_stop, &context, poll, &s_poll_calls),
+                      "WebUI service-toggle phases accept explicit operator acknowledgements");
+                const std::string instruction = std::string(restoration ? "enable only " : "disable only ") +
+                                                service.webui_name + " and apply the change";
+                check(s_captured_prompt.find("DUT WebUI") != std::string::npos &&
+                          s_captured_prompt.find(instruction) != std::string::npos &&
+                          s_captured_prompt.find("without restarting") != std::string::npos,
+                      "each prompt names only the selected service and tells the operator not to restart");
+                check(s_captured_prompt.find(restoration ? "verify recovery" : "re-enable it manually") != std::string::npos,
+                      "disable prompts explain manual cleanup and re-enable prompts explain recovery checks");
+                check(s_poll_calls >= 3 && s_phase_deadline_us == deadline &&
+                          s_captured_prompt.find("2 minutes") != std::string::npos,
+                      "both service-toggle waits poll cooperatively and allow two minutes");
+                check(s_phase_token == (restoration ? 2U : 1U) && !s_phase_waiting && s_phase_prompt[0] == '\0' &&
+                          s_results[s_active_test].status == TestStatus::Running,
+                      "each phase uses its own token and clears AwaitingOperatorAction on acknowledgement");
+            }
+            const std::string phases = context.phases;
+            const auto disable_ack = phases.find("Injection phase: operator acknowledged");
+            const auto enable_request = phases.find("Restoration phase requested");
+            const auto enable_ack = phases.find("Restoration phase: operator acknowledged");
+            check(disable_ack < enable_request && enable_request < enable_ack && enable_ack != std::string::npos,
+                  "disable acknowledgement precedes the re-enable request and acknowledgement in evidence");
         }
+
+        reset();
+        s_active_test = test_index_for_number(102);
+        PtpRunContext context{};
+        check(ptp_assist(ptp_tester::Test::ServiceToggleRestore, true, s_stop, &context, nullptr, nullptr) &&
+                  s_captured_prompt.find("DUT WebUI") != std::string::npos &&
+                  s_captured_prompt.find("enable only PTP L2 and apply the change") != std::string::npos &&
+                  s_captured_prompt.find("verify recovery") != std::string::npos &&
+                  s_phase_deadline_us == 121000000,
+              "pending PTP L2 restoration requires re-enabling only PTP L2 and acknowledging within two minutes");
     }
 
     void interruption_and_skip()
@@ -445,6 +490,9 @@ namespace
                 reset();
                 PtpAssistedTestsEnabled = assisted;
                 PtpSuppressionTestEnabled = suppression;
+                check((setting_for(TestDefinition::Kind::NtpServiceToggle) == nullptr) == assisted &&
+                          (setting_for(TestDefinition::Kind::PtpServiceToggle) == nullptr) == assisted,
+                      "NTP and PTP service toggles require the assisted-test opt-in only");
                 const char *disabled = setting_for(TestDefinition::Kind::PtpStandbyRecovery);
                 check((disabled == nullptr) == (assisted && suppression),
                       "standby recovery is disabled unless both independent opt-ins are enabled");
@@ -593,7 +641,7 @@ namespace
 
     void catalog_and_dispatch()
     {
-        check(test_index_for_number(0) == TestCount && test_index_for_number(116) == TestCount,
+        check(test_index_for_number(0) == TestCount && test_index_for_number(118) == TestCount,
               "unknown public test numbers cannot select array entries");
         std::array<bool, TestCount> seen{};
         std::array<bool, PtpL2TestCount> l2_seen{};
@@ -601,7 +649,8 @@ namespace
         bool assisted_seen = false;
         const auto requires_manual_action = [](unsigned number)
         {
-            return number >= 89 && (!AutomateAssistedTesting || number == 100 || number == 101);
+            return number >= 89 && (!AutomateAssistedTesting || number == 91 || number == 101 ||
+                                    number == 102 || number == 117);
         };
         for (size_t position = 0; position < TestCount; ++position)
         {
@@ -621,10 +670,12 @@ namespace
                 check(std::strncmp(Tests[index].name, "PTP L2", 6) == 0, "all PTP L2 names identify L2");
             }
 
-            if (is_ptp_udp_test(Tests[index]))
-                check(std::strstr(Tests[index].name, "PTP L3 UDP ") != nullptr,
-                      "each UDP entry has the required label and dispatches to the UDP engine");
             const auto &test = Tests[index];
+            if (is_ptp_udp_test(test))
+            {
+                const char *label = test.udp_test == ptp_tester::UdpTest::ServiceToggle ? "PTP L3 " : "PTP L3 UDP ";
+                check(std::strstr(test.name, label) != nullptr, "each UDP entry identifies its transport");
+            }
             const bool has_assisted_phase = test_has_assisted_phase(test);
             const bool assisted = requires_manual_action(test.number);
             check(test_requires_operator(test) == assisted &&
@@ -646,20 +697,23 @@ namespace
                                            : position < 82   ? 5
                                            : position < 84   ? 6
                                            : position < 88   ? 5
-                                           : position < 90   ? 9
-                                           : position < 103  ? 7
+                                           : position < 91   ? 9
+                                           : position < 104  ? 7
                                                              : 8),
                   "catalog follows requested transport and assistance groups");
             check(!assisted_seen || has_assisted_phase, "no test without a fixture phase follows one with a fixture phase");
             assisted_seen |= has_assisted_phase;
             ++groups[group];
         }
-        check(groups == std::array<unsigned, 10>{{2, 26, 5, 29, 12, 12, 2, 13, 12, 2}},
+        check(groups == std::array<unsigned, 10>{{2, 26, 5, 29, 12, 12, 2, 13, 13, 3}},
               "all requested groups contain the expected number of tests");
         check(std::all_of(l2_seen.begin(), l2_seen.end(), [](bool value)
                           { return value; }),
               "all stable PTP L2 engine IDs are present");
-        check(TestCount == 115 && TestOrder[0] == 0 && TestOrder[1] == 1 &&
+        const auto &ntp_service_toggle = Tests[test_index_for_number(91)];
+        const auto &ptp_l2_service_toggle = Tests[test_index_for_number(102)];
+        const auto &ptp_l3_service_toggle = Tests[test_index_for_number(117)];
+        check(TestCount == 117 && TestOrder[0] == 0 && TestOrder[1] == 1 &&
                   Tests[30].kind == TestDefinition::Kind::PtpSelectionNtpPolicyLoad &&
                   Tests[31].kind == TestDefinition::Kind::PtpIpv4NtpTimeConsistency && Tests[31].number == 32 &&
                   Tests[32].kind == TestDefinition::Kind::PtpIpv6NtpTimeConsistency && Tests[32].number == 33 &&
@@ -672,11 +726,25 @@ namespace
                   Tests[82].family == AF_UNSPEC && Tests[82].udp_test == ptp_tester::UdpTest::CombinedLoad &&
                   Tests[83].udp_test == ptp_tester::UdpTest::Simultaneous &&
                   Tests[84].family == AF_INET6 && Tests[84].udp_test == ptp_tester::UdpTest::HeaderConformance &&
-                  Tests[90].kind == TestDefinition::Kind::PtpSelectionNtpHoldover && Tests[90].number == 91 &&
-                  Tests[91].kind == TestDefinition::Kind::PtpStandbyExpiryUnqualified && Tests[91].number == 92 &&
-                  Tests[92].kind == TestDefinition::Kind::PtpGnssRecovery && Tests[92].number == 93 &&
-                  Tests[101].kind == TestDefinition::Kind::PtpStandbyRecovery && Tests[101].number == 102,
-              "catalog follows requested order with distinct IPv4 and IPv6 timestamp checks");
+                  ntp_service_toggle.number == 91 && ntp_service_toggle.family == AF_UNSPEC &&
+                  ntp_service_toggle.kind == TestDefinition::Kind::NtpServiceToggle &&
+                  ptp_l2_service_toggle.number == 102 && ptp_l2_service_toggle.family == AF_UNSPEC &&
+                  ptp_l2_service_toggle.kind == TestDefinition::Kind::PtpServiceToggle &&
+                  ptp_test_id(ptp_l2_service_toggle) == ptp_tester::Test::ServiceToggle &&
+                  Tests[test_index_for_number(101)].kind == TestDefinition::Kind::PtpKeyRotation &&
+                  ptp_l3_service_toggle.number == 117 && ptp_l3_service_toggle.family == AF_UNSPEC &&
+                  ptp_l3_service_toggle.kind == TestDefinition::Kind::PtpUdp &&
+                  ptp_l3_service_toggle.udp_test == ptp_tester::UdpTest::ServiceToggle &&
+                  Tests[91].kind == TestDefinition::Kind::PtpSelectionNtpHoldover && Tests[91].number == 92 &&
+                  Tests[92].kind == TestDefinition::Kind::PtpStandbyExpiryUnqualified && Tests[92].number == 93 &&
+                  Tests[93].kind == TestDefinition::Kind::PtpGnssRecovery && Tests[93].number == 94 &&
+                  Tests[102].kind == TestDefinition::Kind::PtpStandbyRecovery && Tests[102].number == 103,
+              "catalog places each service-toggle test in its transport's assisted block and shifts later IDs");
+        check(test_has_assisted_phase(ntp_service_toggle) && test_has_assisted_phase(ptp_l2_service_toggle) &&
+                  test_has_assisted_phase(ptp_l3_service_toggle) &&
+                  test_requires_operator(ntp_service_toggle) && test_requires_operator(ptp_l2_service_toggle) &&
+                  test_requires_operator(ptp_l3_service_toggle),
+              "all three WebUI service toggles require operator-assisted phases");
         check(ptp_test_id(Tests[31]) == ptp_tester::Test::Ipv4NtpTimeConsistency &&
                   ptp_test_id(Tests[32]) == ptp_tester::Test::Ipv6NtpTimeConsistency &&
                   test_involves_ntp(Tests[31]) && test_involves_ntp(Tests[32]) &&
@@ -742,7 +810,7 @@ namespace
         request.udp_ipv4_configured = request.udp_ipv6_configured = true;
         request.metadata.mode = ptp_tester::FirmwareMode::PtpOnly;
         request.scope = TestRequest::Scope::Ptp;
-        check(!test_selected(request, 90) && !test_selected(request, 30) &&
+        check(!test_selected(request, test_index_for_number(92)) && !test_selected(request, 30) &&
                   !test_selected(request, 31) && !test_selected(request, 32) &&
                   test_selected(request, 42),
               "combined-load and NTP time-comparison scenarios are excluded from PTP-only firmware without excluding its dedicated test");
@@ -764,8 +832,11 @@ namespace
                     const auto &test = Tests[index];
                     if (!is_ptp_udp_test(test))
                         continue;
-                    const bool configured = test.family == AF_INET ? ipv4 : test.family == AF_INET6 ? ipv6
-                                                                                                    : ipv4 && ipv6;
+                    const bool configured = test.udp_test == ptp_tester::UdpTest::ServiceToggle
+                                                 ? ipv4 || ipv6
+                                                 : test.family == AF_INET   ? ipv4
+                                                 : test.family == AF_INET6 ? ipv6
+                                                                            : ipv4 && ipv6;
                     check(test_selected(request, index) == configured, "blank UDP addresses disable that family and dual-stack scenarios");
                     request.scope = TestRequest::Scope::Individual;
                     request.index = static_cast<int>(index);
@@ -788,6 +859,7 @@ int main()
             interruption_and_skip();
             both_opt_ins();
         }
+        service_toggle_prompts();
         catalog_and_dispatch();
         std::printf("PASS: PTP assistance/catalog (%s mode): %zu assertions, 0 failures\n",
                     AutomateAssistedTesting ? "relay" : "manual", s_assertions);
