@@ -607,6 +607,17 @@ namespace
                 other.requester[9] ^= 3;
             check(!match_delay_response(other, Master.data(), 1, 0x1234, Requester.data()), "delay response key mismatch rejected");
         }
+        for (int64_t correction : {int64_t{-1}, int64_t{1}})
+        {
+            auto echoed = response;
+            echoed.correction = correction;
+            check(match_delay_response(echoed, Master.data(), 1, 0x1234, Requester.data(), correction),
+                  "delay response echoing the request correction matches");
+            check(!match_delay_response(echoed, Master.data(), 1, 0x1234, Requester.data()),
+                  "delay response correction must equal the request correction");
+            check(!match_delay_response(response, Master.data(), 1, 0x1234, Requester.data(), correction),
+                  "dropped request correction rejected");
+        }
         const std::array<uint8_t, 6> mac = {2, 0x11, 0x22, 0x33, 0x44, 0x55};
         for (uint8_t minor : std::initializer_list<uint8_t>{0, 1})
         {
@@ -793,7 +804,9 @@ namespace
             check(guarded.front() == 0xcd && guarded.back() == 0xcd, label + " exact-size buffer guards");
             check(std::equal(expected.begin(), expected.end(), guarded.begin() + 1), label + " independent exact wire image");
             const bool positive = fixture.mutation == Mutation::MinorVersion || fixture.mutation == Mutation::Padding ||
-                                  fixture.mutation == Mutation::SecondPort;
+                                  fixture.mutation == Mutation::SecondPort ||
+                                  fixture.mutation == Mutation::PositiveCorrection ||
+                                  fixture.mutation == Mutation::NegativeCorrection;
             check(mutation_expects_response(fixture.mutation, guarded[16] >> 4) == positive,
                   label + " confirmed firmware response policy");
             const size_t header = fixture.mutation == Mutation::Vlan ? 18 : 14;
@@ -804,7 +817,7 @@ namespace
                 check(message.minor_version == 1, "supported unsigned v2.1 request must receive a response");
             if (fixture.mutation == Mutation::PositiveCorrection || fixture.mutation == Mutation::NegativeCorrection)
                 check(message.correction == (fixture.mutation == Mutation::PositiveCorrection ? 1 : -1),
-                      "tester decodes signed corrections; confirmed firmware requires zero Delay_Req correction");
+                      "tester decodes signed corrections; firmware echoes nonzero Delay_Req correction in Delay_Resp");
             if (positive)
                 check(message.source[9] == (fixture.mutation == Mutation::SecondPort ? 2 : 1) && message.sequence == 0x1234,
                       label + " positive control preserves request correlation");
@@ -865,7 +878,8 @@ namespace
             check(message_length == 44 + AuthTlvSize &&
                       auth.verify(frame.data() + 14, message_length) == AuthResult::Valid,
                   std::string(MutationNames[index]) + " retains a valid authenticated PTP request");
-            const bool positive = mutation == Mutation::Control || mutation == Mutation::SecondPort;
+            const bool positive = mutation == Mutation::Control || mutation == Mutation::SecondPort ||
+                                  mutation == Mutation::PositiveCorrection || mutation == Mutation::NegativeCorrection;
             check(mutation_expects_response(mutation, frame[15] >> 4) == positive,
                   std::string(MutationNames[index]) + " signed response expectation uses the actual v2.1 version");
             if (mutation == Mutation::Control)
@@ -975,7 +989,8 @@ namespace
             for (int64_t correction : {int64_t{-1}, int64_t{1}})
             {
                 message.correction = correction;
-                check(!restricted_output(packet, message), "restricted output rejects signed nonzero correction");
+                check(restricted_output(packet, message) == (type == 9),
+                      "only Delay_Resp may carry the echoed Delay_Req correction");
             }
             message.correction = 0;
             message.flags ^= TwoStepFlag;

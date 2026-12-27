@@ -1,4 +1,4 @@
-# ESP32 Time Server Tester (version 2.2)
+# ESP32 Time Server Tester (version 2.2.1)
 
 **ESP32 Time Server Tester** is a Network Time Protocol (NTP) and Precision Time Protocol (PTP) Time Server testing application designed to run on an ESP32-P4 development board with an Ethernet connection (as these are inexpensive yet capable of hardware timestamping over Ethernet Layer 2, IPv4, and IPv6).  It is an ideal companion to [ESP32TimeServer](https://github.com/roblatour/ESP32TimeServer) or any other local NTP or PTP Time Server solution under development.
 

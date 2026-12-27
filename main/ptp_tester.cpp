@@ -1113,10 +1113,12 @@ namespace ptp_tester
             return true;
         }
 
+        // IEEE 1588 E2E: Delay_Resp carries the Delay_Req correctionField (the DUT stamps whole nanoseconds).
         bool match_delay_response(const Message &message, const uint8_t *master, uint8_t minor_version,
-                                  uint16_t sequence, const uint8_t *requester)
+                                  uint16_t sequence, const uint8_t *requester, int64_t request_correction = 0)
         {
             return message.type == 9 && message.minor_version == minor_version && message.sequence == sequence &&
+                   message.correction == request_correction &&
                    std::memcmp(message.source, master, 10) == 0 && std::memcmp(message.requester, requester, 10) == 0;
         }
 
@@ -1237,7 +1239,8 @@ namespace ptp_tester
             }
             length += message.authenticated ? AuthTlvSize : 0;
             return packet.length >= 14 + length && read16(packet.frame + 16) == length &&
-                   message.minor_version == (message.authenticated ? 1 : 0) && message.correction == 0 &&
+                   message.minor_version == (message.authenticated ? 1 : 0) &&
+                   (message.type == 9 || message.correction == 0) &&
                    (message.type == 11 ? message.flags == 0 ||
                                              ((message.flags & ~uint16_t{3}) == (PtpTimescaleFlag | UtcValidFlag) &&
                                               (message.flags & 3) != 3)
@@ -1552,6 +1555,7 @@ namespace ptp_tester
         bool mutation_expects_response(Mutation mutation, uint8_t minor_version)
         {
             return mutation == Mutation::MinorVersion || mutation == Mutation::Padding || mutation == Mutation::SecondPort ||
+                   mutation == Mutation::PositiveCorrection || mutation == Mutation::NegativeCorrection ||
                    (mutation == Mutation::Control && minor_version == 1);
         }
 
@@ -2522,7 +2526,7 @@ namespace ptp_tester
                 if (parsed != ParseResult::Valid || !restricted_output(packet, message))
                 {
                     protocol_fault = true;
-                    reason = "target message violates restricted version/length/flags/zero-correction wire policy";
+                    reason = "target message violates restricted version/length/flags/correction wire policy";
                     return false;
                 }
                 if (const char *issue = service_authentication.observe(message))
@@ -2846,6 +2850,7 @@ namespace ptp_tester
                 const bool expected = mutation_expects_response(mutation, minor_version);
                 const size_t message_offset = mutation == Mutation::Vlan ? 18 : 14;
                 std::memcpy(identity, frame.data() + message_offset + 20, 10);
+                const int64_t request_correction = read_signed64(frame.data() + message_offset + 8);
                 Timestamp transmit{};
                 const int64_t sent_us = esp_timer_get_time();
                 if (!session.send(frame.data(), length, expected ? &transmit : nullptr))
@@ -2868,7 +2873,8 @@ namespace ptp_tester
                     }
                     Message message{};
                     if (!session.decode(packet, message) ||
-                        !match_delay_response(message, session.master.source, session.master.minor_version, sequence, identity))
+                        !match_delay_response(message, session.master.source, session.master.minor_version, sequence, identity,
+                                              request_correction))
                         continue;
                     response = true;
                     verified = message.authenticated;
