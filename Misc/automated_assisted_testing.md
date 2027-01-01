@@ -54,19 +54,28 @@ The tester controls four independent, normally connected paths. GPIO high discon
 
 | Group                           | Tests                 | Tester GPIO          | Controlled path                                      |
 | ------------------------------- | --------------------- | -------------------- | ---------------------------------------------------- |
-| Existing GNSS loss/recovery     | 93, 102, 104, 110     | 3                    | GNSS UART data to/from DUT; PPS remains connected    |
-| PPS loss/recovery               | 94, 97, 105, 111      | 4                    | GNSS PPS; UART remains connected                     |
-| Server link loss/recovery       | 95, 98, 106, 112      | 5                    | Server-side Ethernet; tester link remains connected  |
-| Membership startup/query checks | 108, 114              | 5                    | Server-side Ethernet, cycled while capture is active |
-| Restart / OTA recovery          | 96, 99, 107, 113      | 6                    | Carrier-fed DUT power                                |
-| Standby expiry while unqualified | 92                   | 3                    | GNSS UART data to/from DUT; PPS remains connected    |
-| Extended GNSS loss/recovery     | 89, 90, 91, 103, 109, 115 | **3 and 4 together** | Both GNSS UART and PPS                           |
+| Existing GNSS loss/recovery     | 94, 103, 105, 111     | 3                    | GNSS UART data to/from DUT; PPS remains connected    |
+| PPS loss/recovery               | 95, 98, 106, 112      | 4                    | GNSS PPS; UART remains connected                     |
+| Server link loss/recovery       | 96, 99, 107, 113      | 5                    | Server-side Ethernet; tester link remains connected  |
+| Membership startup/query checks | 109, 115              | 5                    | Server-side Ethernet, cycled while capture is active |
+| Restart / OTA recovery          | 97, 100, 108, 114     | 6                    | Carrier-fed DUT power                                |
+| Standby expiry while unqualified | 93                   | 3                    | GNSS UART data to/from DUT; PPS remains connected    |
+| Extended GNSS loss/recovery     | 89, 90, 92, 104, 110, 116 | **3 and 4 together** | Both GNSS UART and PPS                           |
 
 The GPIO assignments are configurable in [the settings header](../main/ESP32TimeServerTesterSettings.h). Use suitable 3.3 V-compatible relay drivers; do not drive relay coils directly from ESP32-P4 GPIOs. Power the drivers from a suitable stable supply with a common ground. Wire normally closed contacts so a low GPIO leaves each path connected. Signal paths may require multiple appropriately rated contacts.
 
 Keep the tester's Ethernet link and power outside the switched paths. For power-cycle tests, do not independently power the DUT through its USB port: that bypasses the carrier power relay. This fixture exercises restart by power interruption; it does not perform an OTA update.
 
 At each automated injection/restoration phase, the tester switches the path without presenting a prompt or waiting for acknowledgement. The report records GPIO transitions and monotonic timestamps. Initialization/switching failure prevents a pass. Manual phases allow two minutes per acknowledgement; the subsequent holdover observation is separate and can last much longer.
+
+Test **99** (PTP L2 server link recovery while standing by) expects DUT
+silence during the fault, so silence cannot show that the relay cut the link.
+In fixture mode the tester therefore first pings the profile's IPv4 target (or
+IPv6 if no IPv4 target is set) as a positive control. After the server-link
+relay opens, a second non-blocking ping must go unanswered. If the positive
+control fails (no IP target, or an L2-only DUT), or the DUT still answers or
+the probe does not finish while the path is open, the result is `CouldNotRun`
+with a prompt to check the relay contacts and wiring.
 
 Tests **100 and 101** remain instrumented/manual: staged key rotation and timestamp-referenced worker startup. Their independent confirmations cannot be replaced by a relay transition.
 
@@ -75,7 +84,7 @@ for the same target first checks for a fresh Announce and a successful Delay
 control. It proceeds and clears the recovery block only when both confirm
 healthy service; otherwise dependent PTP tests remain blocked.
 
-For **99**, a relay restoration does not establish that the DUT has booted and
+For **100**, a relay restoration does not establish that the DUT has booted and
 is PTP-qualified. After restoration, the tester keeps refreshing the better
 foreign candidate for at least the configured recovery limit, so the DUT boots,
 requalifies GNSS/PPS and runs ranked startup listening while that candidate is

@@ -36,7 +36,7 @@ message(STATUS "DUT PTP policy available=${PTP_POLICY_AVAILABLE}; provenance=${P
 target_compile_definitions(${COMPONENT_TARGET} PRIVATE
     APP_PROJECT_NAME="${CMAKE_PROJECT_NAME}"
     APP_VERSION="${PROJECT_VER}"
-    APP_COPYRIGHT="Copyright Rob Latour, 2026"
+    APP_COPYRIGHT="Copyright Rob Latour, 2027"
     APP_LICENSE="MIT"
     APP_HOMEPAGE="https://github.com/roblatour/ESP32TimeServerTester"
     APP_GIT_SHA="${GIT_SHA}"

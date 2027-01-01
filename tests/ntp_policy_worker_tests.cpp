@@ -1,5 +1,5 @@
 // ESP32 Time Server Tester
-// Copyright Rob Latour, 2026
+// Copyright Rob Latour, 2027
 // License: MIT
 
 #include "../main/ntp_load_schedule.h"
@@ -21,11 +21,25 @@ namespace
     constexpr uint32_t PtpResponseWindowMs = 500;
     constexpr uint32_t PtpObservationMs = 1000;
     constexpr uint32_t PtpCombinedRequestsPerSecond = 10;
-    struct symmetric_key_t { bool configured = true; };
-    enum class TestStatus { NotRun, Pass, Fail, CouldNotRun };
+    struct symmetric_key_t
+    {
+        bool configured = true;
+    };
+    enum class TestStatus
+    {
+        NotRun,
+        Pass,
+        Fail,
+        CouldNotRun
+    };
     struct TestDefinition
     {
-        enum class Kind { InvalidAuth, MissingAuth, TruncatedMac };
+        enum class Kind
+        {
+            InvalidAuth,
+            MissingAuth,
+            TruncatedMac
+        };
     };
     bool has_test_key(const symmetric_key_t &key) { return key.configured; }
 
@@ -197,7 +211,7 @@ int main()
         policy.required = true;
         combined_ntp_policy_worker(&policy);
         check(s_controls == 4 && s_invalid == 2 && s_unsigned == 2 &&
-              classify(policy) == ntp_load::ProbeResult::Pass,
+                  classify(policy) == ntp_load::ProbeResult::Pass,
               "required policy adds unsigned rejection on both families");
         check(ntp_load::classify_policy_probes(policy.evidence, true, 999000, policy.evidence.end_us - 1, true) ==
                   ntp_load::ProbeResult::Unavailable,
@@ -249,7 +263,7 @@ int main()
         s_on_invalid = finish_observation;
         combined_ntp_policy_worker(&policy);
         check(s_invalid == 1 && s_unsigned == 0 && s_controls == 1 &&
-              classify(policy) == ntp_load::ProbeResult::Unavailable,
+                  classify(policy) == ntp_load::ProbeResult::Unavailable,
               "window closure during a negative probe prevents further work and cannot pass");
     }
     {
@@ -271,7 +285,7 @@ int main()
         NtpPolicyWorker policy{&load, &key, &key};
         combined_ntp_policy_worker(&policy);
         check(s_controls == 0 && s_invalid == 0 && s_signals == 1 &&
-              classify(policy) == ntp_load::ProbeResult::Unavailable,
+                  classify(policy) == ntp_load::ProbeResult::Unavailable,
               "missing established load cannot produce policy evidence");
     }
     {
@@ -283,7 +297,7 @@ int main()
         s_stop_tests_requested.store(true);
         combined_ntp_policy_worker(&policy);
         check(s_controls == 0 && s_invalid == 0 && s_signals == 1 &&
-              classify(policy) == ntp_load::ProbeResult::Unavailable,
+                  classify(policy) == ntp_load::ProbeResult::Unavailable,
               "cancellation cannot publish successful policy evidence");
     }
     {
@@ -291,19 +305,19 @@ int main()
         char output[512] = {};
         check(ntp_controlled_authentication_rejection(AF_INET, TestDefinition::Kind::InvalidAuth,
                                                       key, true, output, sizeof(output)) == TestStatus::Pass &&
-              s_signed_controls == 2 && s_invalid == 1,
+                  s_signed_controls == 2 && s_invalid == 1,
               "standalone invalid-authentication rejection needs signed controls on both sides");
         reset();
         s_invalid_status[0] = TestStatus::Fail;
         check(ntp_controlled_authentication_rejection(AF_INET, TestDefinition::Kind::InvalidAuth,
                                                       key, true, output, sizeof(output)) == TestStatus::Fail &&
-              s_signed_controls == 2,
+                  s_signed_controls == 2,
               "an accepted invalid probe fails when both signed controls are healthy");
         reset();
         s_failed_control = 1;
         check(ntp_controlled_authentication_rejection(AF_INET, TestDefinition::Kind::InvalidAuth,
                                                       key, true, output, sizeof(output)) == TestStatus::CouldNotRun &&
-              s_invalid == 0,
+                  s_invalid == 0,
               "a failed before-control prevents an invalid probe from being sent");
     }
     {
@@ -312,12 +326,12 @@ int main()
         char output[512] = {};
         check(ntp_controlled_authentication_rejection(AF_INET, TestDefinition::Kind::MissingAuth,
                                                       no_key, false, output, sizeof(output)) == TestStatus::Pass &&
-              s_unsigned_controls == 2 && s_invalid == 1,
+                  s_unsigned_controls == 2 && s_invalid == 1,
               "mixed policy can use healthy unsigned controls when no NTP key is configured");
         reset();
         check(ntp_controlled_authentication_rejection(AF_INET, TestDefinition::Kind::MissingAuth,
                                                       no_key, true, output, sizeof(output)) == TestStatus::CouldNotRun &&
-              s_controls == 0 && s_invalid == 0,
+                  s_controls == 0 && s_invalid == 0,
               "required policy without a key cannot report a rejection pass");
     }
     {
@@ -350,8 +364,8 @@ int main()
         check(load.full_window && load.traffic_established.load() && load.pacing_misses == 0 && s_signals == 1,
               "selected NTP traffic covers the full PTP collection window");
         check(((mask & 1) != 0 ? load.attempts[0] > 0 : load.attempts[0] == 0) &&
-              ((mask & 2) != 0 ? load.attempts[1] > 0 : load.attempts[1] == 0) &&
-              load.attempts[0] == s_family_controls[0] && load.attempts[1] == s_family_controls[1],
+                  ((mask & 2) != 0 ? load.attempts[1] > 0 : load.attempts[1] == 0) &&
+                  load.attempts[0] == s_family_controls[0] && load.attempts[1] == s_family_controls[1],
               "family mask schedules only the selected IPv4/IPv6 NTP workers");
     }
     {

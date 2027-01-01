@@ -1806,6 +1806,54 @@ namespace
         config.automated_assist = false;
         check(classify_standby_restoration(Test::StandbyRestartRecovery, config, false, false, false) == Result::Fail,
               "silence after operator-confirmed restart qualification remains a failure");
+
+        struct FakeReachability
+        {
+            Reachability started;
+            Reachability polled;
+            int starts = 0;
+            int polls = 0;
+            static Reachability call(bool start, void *context)
+            {
+                auto *fake = static_cast<FakeReachability *>(context);
+                return start ? (++fake->starts, fake->started) : (++fake->polls, fake->polled);
+            }
+        };
+        FakeReachability cut{Reachability::Pending, Reachability::Unreachable};
+        LinkFaultProbe probe{FakeReachability::call, &cut};
+        probe.arm(1000);
+        probe.poll(999);
+        check(cut.starts == 0 && probe.result == Reachability::Pending && !probe.confirmed(),
+              "the link-fault probe waits for the fault to settle and an unstarted probe confirms nothing");
+        probe.poll(1000);
+        probe.poll(1001);
+        probe.poll(1002);
+        check(cut.starts == 1 && cut.polls == 1 && probe.confirmed(),
+              "an unanswered probe confirms the link cut once and stops polling");
+        FakeReachability intact{Reachability::Pending, Reachability::Reachable};
+        probe = LinkFaultProbe{FakeReachability::call, &intact};
+        probe.arm(0);
+        probe.poll(0);
+        probe.poll(1);
+        check(probe.result == Reachability::Reachable && !probe.confirmed(),
+              "a DUT that still answers during the commanded fault does not confirm the link cut");
+        FakeReachability pending{Reachability::Pending, Reachability::Pending};
+        probe = LinkFaultProbe{FakeReachability::call, &pending};
+        probe.arm(0);
+        probe.poll(0);
+        probe.poll(1);
+        check(!probe.confirmed(), "a probe still pending at the end of the fault does not confirm the link cut");
+        FakeReachability unavailable{Reachability::Unavailable, Reachability::Unreachable};
+        probe = LinkFaultProbe{FakeReachability::call, &unavailable};
+        probe.arm(0);
+        probe.poll(0);
+        probe.poll(1);
+        check(unavailable.polls == 0 && !probe.confirmed(), "an unavailable probe never confirms the link cut");
+        probe = LinkFaultProbe{};
+        probe.arm(0);
+        probe.poll(0);
+        check(probe.result == Reachability::Unavailable && !probe.confirmed(),
+              "a missing reachability callback never confirms the link cut");
     }
 
     void additional_selection_and_authentication_fixtures()

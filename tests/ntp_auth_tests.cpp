@@ -1,5 +1,5 @@
 // ESP32 Time Server Tester
-// Copyright Rob Latour, 2026
+// Copyright Rob Latour, 2027
 // License: MIT
 
 #include <array>
@@ -25,7 +25,9 @@ namespace
         BCRYPT_HASH_HANDLE hash = nullptr;
     };
 
-#define PSA_HASH_OPERATION_INIT {}
+#define PSA_HASH_OPERATION_INIT \
+    {                           \
+    }
 
     int failure_step = 0;
     unsigned update_count = 0;
@@ -95,7 +97,7 @@ int main()
     check(append_ntp_authentication(packet.data(), packet.size(), &length, key),
           "production signing accepts a valid key and packet");
     check(length == packet.size() &&
-          packet[48] == 0 && packet[49] == 0 && packet[50] == 0x12 && packet[51] == 0x34,
+              packet[48] == 0 && packet[49] == 0 && packet[50] == 0x12 && packet[51] == 0x34,
           "authentication appends the expected network-order key ID and trailer length");
     check(std::memcmp(packet.data() + 52, expected.data(), expected.size()) == 0,
           "production signing matches the independent SHA256(key || packet) golden vector");
@@ -119,7 +121,7 @@ int main()
     const symmetric_key_t no_value{0x1234, ""};
     size_t request_length = NtpPacketSize;
     check(!append_ntp_authentication(modified.data(), modified.size(), &request_length, no_id) &&
-          !append_ntp_authentication(modified.data(), modified.size(), &request_length, no_value),
+              !append_ntp_authentication(modified.data(), modified.size(), &request_length, no_value),
           "signing requires both key ID and key material");
     check(!append_ntp_authentication(modified.data(), modified.size() - 1, &request_length, key),
           "signing rejects insufficient trailer capacity");
@@ -131,7 +133,7 @@ int main()
         update_count = 0;
         request_length = NtpPacketSize;
         check(!append_ntp_authentication(modified.data(), modified.size(), &request_length, key) &&
-              request_length == NtpPacketSize,
+                  request_length == NtpPacketSize,
               "each PSA signing failure is surfaced without publishing a signed length");
         update_count = 0;
         check(!verify_ntp_authentication(packet.data(), length, key),

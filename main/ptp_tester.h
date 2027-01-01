@@ -1,5 +1,5 @@
 // ESP32TimeServerTester v2
-// Copyright Rob Latour, 2026
+// Copyright Rob Latour, 2027
 // License: MIT
 // Website: https://github.com/roblatour/ESP32TimeServerTester
 //
@@ -341,6 +341,15 @@ namespace ptp_tester
 
     using AssistPoll = bool (*)(void *context);
 
+    // Result of a non-PTP DUT reachability probe used to confirm a fixture server-link fault.
+    enum class Reachability : uint8_t
+    {
+        Unavailable,
+        Pending,
+        Reachable,
+        Unreachable,
+    };
+
     struct Config
     {
         DutPolicy policy{};
@@ -380,6 +389,9 @@ namespace ptp_tester
         void (*observation)(bool starting, void *context) = nullptr;
         bool (*ntp_sample)(bool ipv6, uint64_t *utc_ntp, int64_t *sample_us,
                            uint32_t *uncertainty_us, void *context) = nullptr;
+        // start=true cancels any earlier probe and begins a new one (Pending or Unavailable);
+        // start=false polls without blocking.
+        Reachability (*dut_reachability)(bool start, void *context) = nullptr;
         void *context = nullptr;
     };
 

@@ -1,8 +1,28 @@
-// ESP32TimeServerTester v2.2
-// Copyright Rob Latour, 2026
+// ESP32TimeServerTester v2.2.2
+// Copyright Rob Latour, 2027
 // License: MIT
 // Website: https://github.com/roblatour/ESP32TimeServerTester
 //
+
+/*
+
+COM 9
+
+time_tester: *********************************************************
+time_tester: ESP32TimeServerTester v2.1.0 is open for business
+time_tester: Host name:               ESP32TimeServerTester
+time_tester: MAC address:             12:34:56:78:90:AB
+time_tester: IPv4 address:            192.168.1.201
+time_tester: Link-local IPv6 address: FE80::1034:56FF:FE78:90AB
+time_tester: Unique-local IPv6 (ULA): Not assigned
+time_tester: Global IPv6 (GUA):       Not assigned
+time_tester: Browse to:               http://ESP32TimeServerTester
+time_tester: *********************************************************
+
+time_tester: New IPv6 unique-local (ULA) address: FDAC:1111:2222:1:1034:56FF:FE78:90AB
+time_tester: IPv6 address now in use: FDAC:1111:2222:1:1034:56FF:FE78:90AB
+
+*/
 
 #pragma once
 
@@ -22,7 +42,7 @@ static_assert(OTEReceiveTimeoutSeconds > 0 && OTEReceiveTimeoutSeconds <= 65535)
 static_assert(OTEMaxUploadTimeSeconds > 0 && OTEMaxUploadTimeSeconds <= 3600);
 
 // to override the current mac address, set it directly below, e.g."00:00:00:00:07:24";
-static constexpr char MACAddress[] = "";
+static constexpr char MACAddress[] = "12:34:56:78:90:AB";
 
 static constexpr uint16_t DefaultNtpPort = 123;
 

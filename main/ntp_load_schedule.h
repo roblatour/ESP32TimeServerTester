@@ -1,5 +1,5 @@
 // ESP32TimeServerTester v2
-// Copyright Rob Latour, 2026
+// Copyright Rob Latour, 2027
 // License: MIT
 // Website: https://github.com/roblatour/ESP32TimeServerTester
 //
@@ -87,7 +87,7 @@ namespace ntp_load
     }
 
     inline AuthRejectionResponse classify_auth_rejection(const uint8_t *packet, size_t length, uint8_t version,
-                                                          uint64_t request_timestamp)
+                                                         uint64_t request_timestamp)
     {
         if (packet == nullptr || length < 48 || ((packet[0] >> 3) & 7) != version ||
             (packet[0] & 7) != 4 || timestamp(packet + 24) != request_timestamp)

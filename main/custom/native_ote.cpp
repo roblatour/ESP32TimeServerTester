@@ -1,5 +1,5 @@
 // ESP32TimeServerTester v2
-// Copyright Rob Latour, 2026
+// Copyright Rob Latour, 2027
 // License: MIT
 // Website: https://github.com/roblatour/ESP32TimeServerTester
 //
@@ -171,7 +171,7 @@ namespace
             return send_response(request, "409 Conflict", "Stop running tests before updating firmware\n");
 
         const int64_t deadline_us = esp_timer_get_time() +
-                                   static_cast<int64_t>(OTEMaxUploadTimeSeconds) * 1000000LL;
+                                    static_cast<int64_t>(OTEMaxUploadTimeSeconds) * 1000000LL;
         report_progress(0, request->content_len);
         char buffer[BufferSize];
         esp_err_t result = receive_bytes(request, buffer, ImagePrefixSize, deadline_us);

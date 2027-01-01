@@ -1,5 +1,5 @@
 // ESP32TimeServerTester v2
-// Copyright Rob Latour, 2026
+// Copyright Rob Latour, 2027
 // License: MIT
 // Website: https://github.com/roblatour/ESP32TimeServerTester
 //
@@ -545,6 +545,52 @@ namespace ptp_tester
                 return Result::CouldNotRun;
             return Result::Fail;
         }
+
+        constexpr int64_t ReachabilityBaselineUs = 3000000;
+
+        const char *reachability_text(Reachability reachability)
+        {
+            switch (reachability)
+            {
+            case Reachability::Pending:
+                return "probe incomplete";
+            case Reachability::Reachable:
+                return "DUT answered";
+            case Reachability::Unreachable:
+                return "DUT unreachable";
+            default:
+                return "probe unavailable";
+            }
+        }
+
+        // Only an unanswered non-PTP probe, started after the fault settles, confirms that the server link was cut.
+        struct LinkFaultProbe
+        {
+            Reachability (*callback)(bool start, void *context) = nullptr;
+            void *context = nullptr;
+            int64_t start_us = 0;
+            bool armed = false;
+            bool started = false;
+            Reachability result = Reachability::Unavailable;
+
+            void arm(int64_t at_us)
+            {
+                start_us = at_us;
+                armed = true;
+                started = false;
+                result = callback != nullptr ? Reachability::Pending : Reachability::Unavailable;
+            }
+
+            void poll(int64_t now)
+            {
+                if (!armed || result != Reachability::Pending || now < start_us)
+                    return;
+                result = callback(!started, context);
+                started = true;
+            }
+
+            bool confirmed() const { return result == Reachability::Unreachable; }
+        };
 
         struct ForeignSchedule
         {
@@ -4958,7 +5004,8 @@ namespace ptp_tester
                 }
                 window_us = std::max(static_cast<int64_t>(session.config.timeout_ms) * 1000,
                                      announce_us * 2 + static_cast<int64_t>(session.config.response_window_ms +
-                                                                           session.config.processing_allowance_ms) * 1000);
+                                                                            session.config.processing_allowance_ms) *
+                                                           1000);
                 evidence.add("No validated source policy; using the selected domain, wire authentication and observed Announce interval. ");
             }
             if (!service_window(session, esp_timer_get_time() + window_us, 0, true) || !session.control())
@@ -5020,6 +5067,7 @@ namespace ptp_tester
             int64_t first_unexpected_us = 0;
             uint32_t unexpected = 0;
             bool violated = false;
+            LinkFaultProbe *link_probe = nullptr;
 
             static bool assist_poll(void *context)
             {
@@ -5038,6 +5086,8 @@ namespace ptp_tester
                     return false;
                 }
                 last_poll_us = now;
+                if (link_probe != nullptr)
+                    link_probe->poll(now);
                 if (now >= stream.next_us && !stream.send(session, false, false))
                     return false;
                 if (now >= next_probe_us)
@@ -5126,6 +5176,30 @@ namespace ptp_tester
                                  "or separate qualification from expiry; fault not requested. ");
                     return Result::CouldNotRun;
                 }
+                const bool confirm_link = session.config.automated_assist && test == Test::StandbyLinkRecovery;
+                LinkFaultProbe link_probe{session.config.dut_reachability, session.config.context};
+                if (confirm_link)
+                {
+                    // Silence in standby cannot show that the relay cut the link, so require a non-PTP positive control first.
+                    session.progress("Standby recovery: non-PTP reachability positive control");
+                    link_probe.arm(esp_timer_get_time());
+                    const int64_t deadline = esp_timer_get_time() + ReachabilityBaselineUs;
+                    while (session.healthy() && link_probe.result == Reachability::Pending && esp_timer_get_time() < deadline)
+                    {
+                        link_probe.poll(esp_timer_get_time());
+                        if (link_probe.result == Reachability::Pending)
+                            vTaskDelay(std::max<TickType_t>(1, pdMS_TO_TICKS(50)));
+                    }
+                    if (link_probe.result != Reachability::Reachable)
+                    {
+                        evidence.add("Non-PTP reachability positive control failed (%s): the server-link fault cannot be "
+                                     "confirmed without a DUT that answers ICMP on its configured IPv4/IPv6 target "
+                                     "(an L2-only DUT cannot); server link fault not requested. ",
+                                     reachability_text(link_probe.result));
+                        return Result::CouldNotRun;
+                    }
+                    evidence.add("Non-PTP reachability positive control: DUT answered ICMP before the fault. ");
+                }
                 session.progress("Standby recovery: stable healthy before-control");
                 if (!service_window(session, esp_timer_get_time() + healthy_window_us(session.config), 0, true) ||
                     !session.control())
@@ -5170,7 +5244,7 @@ namespace ptp_tester
                 evidence.add("Scope: controlled %s loss/restart and restoration; tester Ethernet link remains connected. "
                              "%s; silence alone does not prove a fault. "
                              "Fresh foreign Announces continue %s; refresh=%lld us poll budget=%lld us. ",
-                             fault, session.config.automated_assist ? "The tester commands fixture path switches; internal DUT fault and fresh qualification are not independently verified" : "Operator verifies the DUT fault and fresh qualification",
+                             fault, session.config.automated_assist ? (confirm_link ? "The tester commands fixture path switches and requires an unanswered non-PTP probe to confirm the server-link cut; fresh qualification is not independently verified" : "The tester commands fixture path switches; internal DUT fault and fresh qualification are not independently verified") : "Operator verifies the DUT fault and fresh qualification",
                              expire_unqualified                ? (session.config.automated_assist ? "through the DUT withdrawal limit after the fixture fault" : "through the fault prompt")
                              : session.config.automated_assist ? "during both fixture phases"
                                                                : "during both prompts",
@@ -5303,8 +5377,15 @@ namespace ptp_tester
                 session.progress(session.config.automated_assist
                                      ? "Fixture fault commanded: maintaining foreign-master refresh and quiet service"
                                      : "Fault acknowledged: maintaining foreign-master refresh and quiet service");
+                if (confirm_link)
+                {
+                    link_probe.arm(esp_timer_get_time() + static_cast<int64_t>(session.config.processing_allowance_ms) * 1000);
+                    monitor.link_probe = &link_probe;
+                }
                 const bool fault_observed = monitor.wait_until(esp_timer_get_time() + withdrawal +
                                                                static_cast<int64_t>(session.config.timeout_ms) * 1000);
+                // Only replies received while the fixture path is open count, so stop before restoration.
+                monitor.link_probe = nullptr;
                 monitor.record("Fault observation completed");
                 const bool restored = session.config.assist(test, true, session.stop,
                                                             session.config.context, session.interrupted ? nullptr : StandbyMonitor::assist_poll, &monitor);
@@ -5316,6 +5397,18 @@ namespace ptp_tester
                                                                  : "Fresh GNSS/PPS qualification not acknowledged",
                                  session.config.automated_assist ? "Verify the DUT and fixture before retrying." : "Restore the DUT manually if necessary.");
                     return Result::CouldNotRun;
+                }
+                if (confirm_link)
+                {
+                    if (!link_probe.confirmed())
+                    {
+                        evidence.add("Server-link fault not confirmed (%s while the fixture path was commanded open); "
+                                     "check the server-link relay contacts and wiring. Standby silence cannot be attributed "
+                                     "to the fault. ",
+                                     reachability_text(link_probe.result));
+                        return Result::CouldNotRun;
+                    }
+                    evidence.add("Server-link fault confirmed: DUT unreachable by a non-PTP ICMP probe while the fixture path was open. ");
                 }
                 session.progress(session.config.automated_assist
                                      ? "Fixture GPIO commanded to restore path: PTP must remain in standby while the foreign master stays active"
@@ -6478,7 +6571,7 @@ namespace ptp_tester
                         observation.outstanding = false;
                     }
                     const bool needs_request = sustained || (toggle ? observation.announces != 0 && observation.responses == 0
-                                                                      : observation.requests == 0);
+                                                                    : observation.requests == 0);
                     if (send_requests && needs_request && observation.master_locked && !observation.outstanding &&
                         now < active_end && now >= observation.next_request_us)
                         if (!session.send(channel))
@@ -6728,8 +6821,8 @@ namespace ptp_tester
                     session.channels[index].service_after_withdrawal = 0;
                 const int64_t acknowledged = esp_timer_get_time();
                 const int64_t withdrawal_us = test == UdpTest::PpsRecovery
-                    ? gnss_loss::pps_withdrawal_bound_us(session.config.withdrawal_ms, session.config.holdover_seconds)
-                    : static_cast<int64_t>(session.config.withdrawal_ms) * 1000;
+                                                  ? gnss_loss::pps_withdrawal_bound_us(session.config.withdrawal_ms, session.config.holdover_seconds)
+                                                  : static_cast<int64_t>(session.config.withdrawal_ms) * 1000;
                 session.withdrawal_deadline_us = acknowledged + withdrawal_us;
                 const int64_t silence_end = session.withdrawal_deadline_us +
                                             static_cast<int64_t>(session.config.timeout_ms) * 1000;
@@ -7272,7 +7365,7 @@ namespace ptp_tester
                 return Result::CouldNotRun;
             monitor.observing_withdrawal = true;
             monitor.withdrawal_deadline_us = esp_timer_get_time() +
-                                              static_cast<int64_t>(session.config.withdrawal_ms) * 1000;
+                                             static_cast<int64_t>(session.config.withdrawal_ms) * 1000;
             monitor.service_after_withdrawal = 0;
             const int64_t withdrawal_end = monitor.withdrawal_deadline_us +
                                            static_cast<int64_t>(session.config.timeout_ms) * 1000;

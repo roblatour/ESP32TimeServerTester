@@ -1,5 +1,5 @@
 // ESP32 Time Server Tester
-// Copyright Rob Latour, 2026
+// Copyright Rob Latour, 2027
 // License: MIT
 // Wire format matches ESP32 Time Server's immediate HMAC-SHA256-128 TLV.
 
@@ -29,10 +29,14 @@ namespace ptp_tester
             {
             case 0:
             case 1:
-            case 8: return 44;
-            case 9: return 54;
-            case 11: return 64;
-            default: return 0;
+            case 8:
+                return 44;
+            case 9:
+                return 54;
+            case 11:
+                return 64;
+            default:
+                return 0;
             }
         }
 
@@ -44,8 +48,10 @@ namespace ptp_tester
             {
             case 2:
             case 12:
-            case 13: return true;
-            default: return false;
+            case 13:
+                return true;
+            default:
+                return false;
             }
         }
 

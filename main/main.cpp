@@ -1,5 +1,5 @@
 // ESP32TimeServerTester v2.1
-// Copyright Rob Latour, 2026
+// Copyright Rob Latour, 2027
 // License: MIT
 // Website: https://github.com/roblatour/ESP32TimeServerTester
 //
@@ -2380,18 +2380,12 @@ namespace
         xSemaphoreGive(context->completed);
     }
 
-    bool ping_target(int family)
+    bool ping_destination(int family, esp_ping_config_t &config)
     {
         sockaddr_storage destination{};
         socklen_t destination_length = 0;
         if (!target_destination(family, &destination, &destination_length, false))
             return false;
-
-        esp_ping_config_t config = ESP_PING_DEFAULT_CONFIG();
-        config.count = 3;
-        config.interval_ms = 250;
-        config.timeout_ms = 1500;
-        config.interface = static_cast<uint32_t>(esp_netif_get_netif_impl_index(s_eth_netif));
         if (destination.ss_family == AF_INET)
         {
             const auto *address = reinterpret_cast<const sockaddr_in *>(&destination);
@@ -2405,6 +2399,18 @@ namespace
             IP_SET_TYPE_VAL(config.target_addr, IPADDR_TYPE_V6);
         }
         else
+            return false;
+        config.interface = static_cast<uint32_t>(esp_netif_get_netif_impl_index(s_eth_netif));
+        return true;
+    }
+
+    bool ping_target(int family)
+    {
+        esp_ping_config_t config = ESP_PING_DEFAULT_CONFIG();
+        config.count = 3;
+        config.interval_ms = 250;
+        config.timeout_ms = 1500;
+        if (!ping_destination(family, config))
             return false;
 
         PingContext context{xSemaphoreCreateBinary(), false};
@@ -2438,6 +2444,93 @@ namespace
         esp_ping_delete_session(handle);
         vSemaphoreDelete(context.completed);
         return completed && context.succeeded;
+    }
+
+    // Packed as generation << 8 | flags so late callbacks from a cancelled session cannot mark the current one.
+    constexpr uint32_t ReachabilityReplied = 1;
+    constexpr uint32_t ReachabilityEnded = 2;
+    std::atomic<uint32_t> s_reachability_state{0};
+    uint32_t s_reachability_generation = 0;
+    esp_ping_handle_t s_reachability_handle = nullptr;
+
+    void reachability_mark(void *arguments, uint32_t flag)
+    {
+        const uint32_t generation = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(arguments));
+        uint32_t state = s_reachability_state.load();
+        while ((state >> 8) == generation && !s_reachability_state.compare_exchange_weak(state, state | flag))
+        {
+        }
+    }
+
+    void reachability_success(esp_ping_handle_t, void *arguments)
+    {
+        reachability_mark(arguments, ReachabilityReplied);
+    }
+
+    void reachability_end(esp_ping_handle_t, void *arguments)
+    {
+        reachability_mark(arguments, ReachabilityEnded);
+    }
+
+    void ptp_reachability_stop()
+    {
+        s_reachability_state.store(0);
+        if (s_reachability_handle == nullptr)
+            return;
+        esp_ping_stop(s_reachability_handle);
+        esp_ping_delete_session(s_reachability_handle);
+        s_reachability_handle = nullptr;
+    }
+
+    ptp_tester::Reachability ptp_dut_reachability(bool start, void *)
+    {
+        if (start)
+        {
+            ptp_reachability_stop();
+            esp_ping_config_t config = ESP_PING_DEFAULT_CONFIG();
+            config.count = 3;
+            config.interval_ms = 250;
+            config.timeout_ms = 500;
+            if (!ping_destination(AF_INET, config) && !ping_destination(AF_INET6, config))
+                return ptp_tester::Reachability::Unavailable;
+            s_reachability_generation = (s_reachability_generation + 1) & 0xFFFFFF;
+            if (s_reachability_generation == 0)
+                s_reachability_generation = 1;
+            s_reachability_state.store(s_reachability_generation << 8);
+            const esp_ping_callbacks_t callbacks = {
+                .cb_args = reinterpret_cast<void *>(static_cast<uintptr_t>(s_reachability_generation)),
+                .on_ping_success = reachability_success,
+                .on_ping_timeout = nullptr,
+                .on_ping_end = reachability_end,
+            };
+            esp_ping_handle_t handle = nullptr;
+            if (esp_ping_new_session(&config, &callbacks, &handle) != ESP_OK)
+            {
+                s_reachability_state.store(0);
+                return ptp_tester::Reachability::Unavailable;
+            }
+            s_reachability_handle = handle;
+            if (esp_ping_start(handle) != ESP_OK)
+            {
+                ptp_reachability_stop();
+                return ptp_tester::Reachability::Unavailable;
+            }
+            return ptp_tester::Reachability::Pending;
+        }
+        if (s_reachability_handle == nullptr)
+            return ptp_tester::Reachability::Unavailable;
+        const uint32_t state = s_reachability_state.load();
+        if ((state & ReachabilityReplied) != 0)
+        {
+            ptp_reachability_stop();
+            return ptp_tester::Reachability::Reachable;
+        }
+        if ((state & ReachabilityEnded) != 0)
+        {
+            ptp_reachability_stop();
+            return ptp_tester::Reachability::Unreachable;
+        }
+        return ptp_tester::Reachability::Pending;
     }
 
     bool append_detail(char *output, size_t size, const char *format, ...)
@@ -4118,6 +4211,7 @@ namespace
             config.target_identity = ptp_target_identity;
             config.observation = ptp_observation;
             config.ntp_sample = ptp_ntp_sample;
+            config.dut_reachability = ptp_dut_reachability;
             config.context = context.get();
             char policy[1024];
             ptp_policy_text(policy, sizeof(policy));
@@ -4138,6 +4232,7 @@ namespace
             auto result = ptp_tester::involves_ntp(ptp_test)
                               ? run_combined_load(ptp_test, config, profile.key, timestamp, timestamp_size)
                               : ptp_tester::run(ptp_test, config, s_stop_tests_requested, evidence.get(), PtpOutputSize);
+            ptp_reachability_stop();
             if (!ptp_tester::involves_ntp(ptp_test))
                 complete &= append_detail(timestamp, timestamp_size, "%s\n", evidence.get());
             complete &= append_detail(timestamp, timestamp_size, "%s phase evidence:\n%s\n",
@@ -4656,7 +4751,7 @@ IPv4 address:     <span id="network-ipv4">%s</span>
 IPv6 LLA address: <span id="network-lla">%s</span>
 IPv6 ULA address: <span id="network-ula">%s</span>
 IPv6 GUA address: <span id="network-gua">%s</span></pre><hr>
-<footer><br>Copyright Rob Latour, 2026<br>License: MIT<br>Website: <a href="https://github.com/roblatour/ESP32TimeServerTester" target="_blank">https://github.com/roblatour/ESP32TimeServerTester</a></footer>
+<footer><br>Copyright Rob Latour, 2027<br>License: MIT<br>Website: <a href="https://github.com/roblatour/ESP32TimeServerTester" target="_blank">https://github.com/roblatour/ESP32TimeServerTester</a></footer>
 <script>
 function wireKeyVisibility(fieldId,buttonId,hiddenId,name){
     const field=document.getElementById(fieldId),button=document.getElementById(buttonId);
